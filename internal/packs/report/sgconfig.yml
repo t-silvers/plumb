@@ -1,0 +1,4 @@
+ruleDirs:
+  - ast
+testConfigs:
+  - testDir: ast-tests

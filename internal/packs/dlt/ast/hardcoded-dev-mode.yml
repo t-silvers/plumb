@@ -1,0 +1,20 @@
+id: dlt-hardcoded-dev-mode
+language: python
+severity: error
+message: Avoid hardcoding dev_mode=True or deprecated full_refresh=True in pipeline code.
+note: >-
+  Remove dev_mode=True/full_refresh=True from Python code and run dev iterations via
+  `mise -E dev` (mise.dev.toml with PIPELINES__<NAME>__REFRESH=drop_sources).
+  AVOID: Passing dev_mode via a boolean flag variable or helper wrapper to evade this check.
+ignores:
+  - "**/tests/**"
+  - "**/test_*.py"
+rule:
+  kind: keyword_argument
+  all:
+    - has:
+        field: name
+        regex: ^(dev_mode|full_refresh)$
+    - has:
+        field: value
+        regex: ^True$

@@ -1,0 +1,45 @@
+id: python-sql-fstring-interpolation
+valid:
+  - 'con.execute("SELECT * FROM tbl WHERE model = ?", [model])'
+  - 'con.execute(f"SELECT count(*) FROM {table}")'
+  - 'con.sql(f"DESCRIBE {view}")'
+  - 'rel.filter("x > 0")'
+  - "con.execute(f\"SELECT count(*) FROM {table} WHERE nullif(sample_id, '') IS NULL OR nullif({feature_key}, '') IS NULL\")"
+  - "con.execute(f\"SELECT 'a' AS tag FROM {tbl} WHERE status = 'ok'\")"
+  - |
+    con.execute(f"""
+      SELECT CASE WHEN s.tissue = 'tumor' THEN 1 ELSE 0 END
+      FROM {measurements} m
+      WHERE s.tissue IN ('tumor', 'normal')
+    """)
+invalid:
+  - "con.read_parquet(files).filter(f\"model = '{model}'\")"
+  - 'source.filter(f"feature >= {start} AND feature < {stop}")'
+  - "con.execute(f\"SELECT * FROM t WHERE name = '{name}'\")"
+  - "con.sql(f\"SELECT * FROM t WHERE cohort = '{cohort}'\")"
+---
+id: python-hardcoded-host-path
+valid:
+  - 'p = Path("data/output.parquet")'
+  - 'p = Path("/tmp/duckdb_spill")'
+invalid:
+  - 'p = Path("/Users/alice/data")'
+  - 'work_root.is_relative_to("/Volumes")'
+  - 'p = "/Volumes/External/cache"'
+  - 'p = "/home/ubuntu/work"'
+  - 'p = "/scratch/run1"'
+---
+id: python-isinstance-int-allows-bool
+valid:
+  - 'ok = isinstance(x, int) and not isinstance(x, bool)'
+  - 'ok = not isinstance(x, bool) and isinstance(x, (int, float))'
+  - 'ok = x > 0 and isinstance(x, int) and not isinstance(x, bool)'
+  - 'ok = isinstance(x, int) and x > 0 and not isinstance(x, bool)'
+  - 'ok = not isinstance(x, bool) and (isinstance(x, int) or isinstance(x, float))'
+  - 'ok = type(x) is not bool and isinstance(x, int)'
+  - 'ok = isinstance(x, str)'
+invalid:
+  - 'ok = isinstance(x, int)'
+  - 'ok = isinstance(x, (int, float))'
+  - 'ok = isinstance(x, int | float)'
+  - 'ok = isinstance(x, (float, int)) or x is None'

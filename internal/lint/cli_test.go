@@ -1,0 +1,467 @@
+package lint_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/t-silvers/plumb/internal/diag"
+	"github.com/t-silvers/plumb/internal/engine"
+	"github.com/t-silvers/plumb/internal/lint"
+	"github.com/t-silvers/plumb/internal/packs/dlt"
+	"github.com/t-silvers/plumb/internal/packs/mise"
+	"github.com/t-silvers/plumb/internal/packs/python"
+	"github.com/t-silvers/plumb/internal/packs/report"
+)
+
+func TestCLICheckHookAndDoctor(t *testing.T) {
+	packs := []lint.Pack{dlt.New(), mise.New()}
+	inProcess := []string{"cue", "betterleaks"}
+
+	tmp := t.TempDir()
+	clean := filepath.Join(tmp, "mise.toml")
+	if err := os.WriteFile(clean, []byte("[vars]\ndata_dir = \"{{ config_root }}/data\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fakePAT := "ghp_" + "aB3dE5fG7hI9jK1mN3pQ5rS7tU9vW1xY3zA5"
+	leak := filepath.Join(tmp, "leak.txt")
+	if err := os.WriteFile(leak, []byte("GITHUB_TOKEN="+fakePAT+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Clean check is silent exit 0 (and safely ignores deleted paths).
+	var out, errBuf bytes.Buffer
+	code := lint.Run([]string{"check", clean, filepath.Join(tmp, "deleted.py")}, packs, inProcess, engine.ScanSecrets, nil, &out, &errBuf)
+	if code != 0 || out.Len() != 0 {
+		t.Fatalf("expected silent exit 0, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	// Explicit directory arg fails closed (exit 2), never silently skips.
+	errBuf.Reset()
+	code = lint.Run([]string{"check", tmp}, packs, inProcess, engine.ScanSecrets, nil, &out, &errBuf)
+	if code != 2 || !strings.Contains(errBuf.String(), "is a directory") {
+		t.Fatalf("expected exit 2 on directory arg, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	// --secrets catches leak in-process via Betterleaks with rule ID and remediation hint.
+	out.Reset()
+	code = lint.Run([]string{"check", "--secrets", leak}, packs, inProcess, engine.ScanSecrets, nil, &out, &errBuf)
+	if code != 1 || !strings.Contains(out.String(), "github-pat") || !strings.Contains(out.String(), "hint:") {
+		t.Fatalf("expected betterleaks finding with hint, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	// Advisory-only findings render with `advisory [rule]` and `hint:`, and exit 0.
+	advDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(advDir, ".dlt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(advDir, ".dlt", "config.toml"), []byte("[runtime]\ndlthub_telemetry = false\n[load]\ndelete_completed_jobs = true\n[pipelines.promote]\ndestination_type = 'duckdb'\ndataset_name = 'mart'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	advPy := filepath.Join(advDir, "warehouse.py")
+	if err := os.WriteFile(advPy, []byte("import dlt\np = dlt.pipeline('promote', destination='duckdb', dataset_name='mart')\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = lint.Run([]string{"check", advPy}, packs, inProcess, engine.ScanSecrets, nil, &out, &errBuf)
+	if code != 0 || !strings.Contains(out.String(), "advisory [dlt-pipeline-overrides-config]") || !strings.Contains(out.String(), "hint:") {
+		t.Fatalf("expected advisory-only exit 0 with hint, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	// doctor reports in-process and pack tools; doctor mise checks zero external tools.
+	out.Reset()
+	code = lint.Run([]string{"doctor"}, packs, inProcess, engine.ScanSecrets, nil, &out, &errBuf)
+	if code != 0 || !strings.Contains(out.String(), "betterleaks") || !strings.Contains(out.String(), "ast-grep") {
+		t.Fatalf("doctor failed: code=%d out=%q", code, out.String())
+	}
+	out.Reset()
+	code = lint.Run([]string{"doctor", "mise"}, packs, inProcess, engine.ScanSecrets, nil, &out, &errBuf)
+	if code != 0 || strings.Contains(out.String(), "ast-grep") {
+		t.Fatalf("doctor mise should not require ast-grep: code=%d out=%q", code, out.String())
+	}
+
+	// --help exits 0 on check, hook stop, and pack subcommands; bad pack flags exit 2 without double-printing.
+	for _, helpArgs := range [][]string{{"check", "--help"}, {"hook", "stop", "--help"}, {"dlt", "--help"}, {"mise", "--help"}} {
+		out.Reset()
+		errBuf.Reset()
+		if code := lint.Run(helpArgs, packs, inProcess, engine.ScanSecrets, nil, &out, &errBuf); code != 0 {
+			t.Fatalf("%v expected exit 0, got %d", helpArgs, code)
+		}
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := lint.Run([]string{"dlt", "--bogus-flag"}, packs, inProcess, engine.ScanSecrets, nil, &out, &errBuf); code != 2 {
+		t.Fatalf("expected exit 2 on bad pack flag, got %d", code)
+	}
+	if count := strings.Count(errBuf.String(), "flag provided but not defined"); count != 1 {
+		t.Fatalf("expected bad pack flag error printed once, got count=%d stderr=%q", count, errBuf.String())
+	}
+}
+
+func TestCLIBranchAndChangedScoping(t *testing.T) {
+	packs := []lint.Pack{dlt.New(), mise.New()}
+	inProcess := []string{"cue", "betterleaks"}
+	tmp := t.TempDir()
+
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", tmp}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+	}
+	git("init", "-q", "-b", "main")
+	git("config", "user.email", "test@example.com")
+	git("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(tmp, "mise.toml"), []byte("[vars]\ndata_dir = \"{{ config_root }}/data\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "mise.toml")
+	git("commit", "-q", "-m", "base")
+	git("checkout", "-q", "-b", "feat")
+
+	// Mutually exclusive scope flags fail closed (exit 2).
+	t.Chdir(tmp)
+	var out, errBuf bytes.Buffer
+	if code := lint.Run([]string{"check", "--branch", "main", "--changed"}, packs, inProcess, engine.ScanSecrets, nil, &out, &errBuf); code != 2 {
+		t.Fatalf("expected exit 2 on conflicting scopes, got %d", code)
+	}
+	// Unresolvable base ref fails closed (exit 2), never silent pass.
+	if code := lint.Run([]string{"check", "--branch", "nonexistent-ref"}, packs, inProcess, engine.ScanSecrets, nil, &out, &errBuf); code != 2 {
+		t.Fatalf("expected exit 2 on unknown ref, got %d", code)
+	}
+
+	// Introduce uncommitted host path -> --changed catches it.
+	if err := os.WriteFile(filepath.Join(tmp, "mise.toml"), []byte("[env]\nDATA = \"/Volumes/ExternalDisk/bad\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := lint.Run([]string{"check", "--changed"}, packs, inProcess, engine.ScanSecrets, nil, &out, &errBuf); code != 1 || !strings.Contains(out.String(), "/Volumes/ExternalDisk/bad") {
+		t.Fatalf("expected --changed to flag mise.toml, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	// Commit on feature branch -> --branch main catches it via merge-base.
+	git("add", "mise.toml")
+	git("commit", "-q", "-m", "bad mise")
+	out.Reset()
+	errBuf.Reset()
+	if code := lint.Run([]string{"check", "--branch", "main"}, packs, inProcess, engine.ScanSecrets, nil, &out, &errBuf); code != 1 || !strings.Contains(out.String(), "/Volumes/ExternalDisk/bad") {
+		t.Fatalf("expected --branch main to flag committed mise.toml, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+}
+
+func TestCLIJSONOutputCheckAndPacks(t *testing.T) {
+	packs := []lint.Pack{dlt.New(), mise.New()}
+	inProcess := []string{"cue", "betterleaks"}
+
+	tmp := t.TempDir()
+	clean := filepath.Join(tmp, "mise.toml")
+	if err := os.WriteFile(clean, []byte("[vars]\ndata_dir = \"{{ config_root }}/data\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badMiseDir := t.TempDir()
+	badMise := filepath.Join(badMiseDir, "mise.toml")
+	if err := os.WriteFile(badMise, []byte("[env]\nDATA = \"/Users/alice/data\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	advDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(advDir, ".dlt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(advDir, ".dlt", "config.toml"), []byte("[runtime]\ndlthub_telemetry = false\n[load]\ndelete_completed_jobs = true\n[pipelines.promote]\ndestination_type = 'duckdb'\ndataset_name = 'mart'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	advPy := filepath.Join(advDir, "warehouse.py")
+	if err := os.WriteFile(advPy, []byte("import dlt\np = dlt.pipeline('promote', destination='duckdb', dataset_name='mart')\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Clean check --json -> [], exit 0.
+	var out, errBuf bytes.Buffer
+	code := lint.Run([]string{"check", "--json", clean}, packs, inProcess, engine.ScanSecrets, nil, &out, &errBuf)
+	if code != 0 || strings.TrimSpace(out.String()) != "[]" {
+		t.Fatalf("expected [] exit 0, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	// Advisory-only check --json -> valid JSON array with severity=advisory, exit 0.
+	out.Reset()
+	errBuf.Reset()
+	code = lint.Run([]string{"check", "--json", advPy}, packs, inProcess, engine.ScanSecrets, nil, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("expected advisory-only exit 0, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	var advDiags []diag.Diagnostic
+	if err := json.Unmarshal(out.Bytes(), &advDiags); err != nil {
+		t.Fatalf("invalid advisory JSON %q: %v", out.String(), err)
+	}
+	if len(advDiags) != 1 || advDiags[0].Severity != diag.SeverityAdvisory || advDiags[0].RuleID != "dlt-pipeline-overrides-config" {
+		t.Fatalf("unexpected advisory diagnostics: %+v", advDiags)
+	}
+
+	// Error check --json -> valid JSON array with severity=error, exit 1.
+	out.Reset()
+	errBuf.Reset()
+	code = lint.Run([]string{"check", "--json", badMise}, packs, inProcess, engine.ScanSecrets, nil, &out, &errBuf)
+	if code != 1 {
+		t.Fatalf("expected error exit 1, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	var errDiags []diag.Diagnostic
+	if err := json.Unmarshal(out.Bytes(), &errDiags); err != nil {
+		t.Fatalf("invalid error JSON %q: %v", out.String(), err)
+	}
+	if len(errDiags) != 1 || errDiags[0].Severity != diag.SeverityError || errDiags[0].RuleID != "mise/portable-path" || errDiags[0].Hint == "" {
+		t.Fatalf("unexpected error diagnostics: %+v", errDiags)
+	}
+
+	// Pack subcommands support --json (clean, advisory-only, and error) and advertise -json in --help.
+	out.Reset()
+	errBuf.Reset()
+	code = lint.Run([]string{"mise", "--json", tmp}, packs, inProcess, engine.ScanSecrets, nil, &out, &errBuf)
+	if code != 0 || strings.TrimSpace(out.String()) != "[]" {
+		t.Fatalf("plumb mise --json clean expected [] exit 0, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = lint.Run([]string{"mise", "--json", badMiseDir}, packs, inProcess, engine.ScanSecrets, nil, &out, &errBuf)
+	if code != 1 {
+		t.Fatalf("plumb mise --json bad expected exit 1, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	errDiags = nil
+	if err := json.Unmarshal(out.Bytes(), &errDiags); err != nil || len(errDiags) != 1 || errDiags[0].RuleID != "mise/portable-path" {
+		t.Fatalf("unexpected plumb mise --json output %q (err=%v)", out.String(), err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = lint.Run([]string{"dlt", "--json", "--no-secrets", advDir}, packs, inProcess, engine.ScanSecrets, nil, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("plumb dlt --json advisory expected exit 0, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	advDiags = nil
+	if err := json.Unmarshal(out.Bytes(), &advDiags); err != nil || len(advDiags) != 1 || advDiags[0].Severity != diag.SeverityAdvisory {
+		t.Fatalf("unexpected plumb dlt --json output %q (err=%v)", out.String(), err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = lint.Run([]string{"dlt", "--help"}, packs, inProcess, engine.ScanSecrets, nil, &out, &errBuf)
+	if code != 0 || !strings.Contains(errBuf.String(), "-json") {
+		t.Fatalf("plumb dlt --help should advertise -json flag: code=%d stderr=%q", code, errBuf.String())
+	}
+}
+
+func TestCLIBatchASTGrepInvocationsPerPack(t *testing.T) {
+	realASTGrep, err := exec.LookPath("ast-grep")
+	if err != nil {
+		t.Skip("ast-grep not available")
+	}
+
+	binDir := t.TempDir()
+	logFile := filepath.Join(t.TempDir(), "ast-grep-calls.log")
+	shim := filepath.Join(binDir, "ast-grep")
+	script := fmt.Sprintf("#!/bin/sh\necho \"CALL\" >> %q\nexec %q \"$@\"\n", logFile, realASTGrep)
+	if err := os.WriteFile(shim, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	countCalls := func() int {
+		t.Helper()
+		raw, err := os.ReadFile(logFile)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return 0
+			}
+			t.Fatal(err)
+		}
+		trimmed := strings.TrimSpace(string(raw))
+		if trimmed == "" {
+			return 0
+		}
+		return len(strings.Split(trimmed, "\n"))
+	}
+	resetLog := func() {
+		t.Helper()
+		_ = os.Remove(logFile)
+	}
+
+	// 1. python.Pack: checking 3 .py files invokes ast-grep ONCE (not 3 times) and reports findings from all 3.
+	pyDir := t.TempDir()
+	var pyFiles []string
+	for i := range 3 {
+		p := filepath.Join(pyDir, fmt.Sprintf("mod_%d.py", i))
+		if err := os.WriteFile(p, []byte("x = isinstance(v, int)\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pyFiles = append(pyFiles, p)
+	}
+	resetLog()
+	var out, errBuf bytes.Buffer
+	code := lint.Run(append([]string{"check", "--json"}, pyFiles...), []lint.Pack{python.New()}, []string{"cue", "betterleaks"}, engine.ScanSecrets, nil, &out, &errBuf)
+	if code != 1 {
+		t.Fatalf("expected exit 1 for 3 bad python files, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	if calls := countCalls(); calls != 1 {
+		t.Fatalf("expected python.Pack to invoke ast-grep 1 time for 3 .py files, got %d", calls)
+	}
+	var diags []diag.Diagnostic
+	if err := json.Unmarshal(out.Bytes(), &diags); err != nil || len(diags) != 3 {
+		t.Fatalf("expected 3 batched diagnostics from 3 files, got len=%d err=%v out=%q", len(diags), err, out.String())
+	}
+
+	// 2. report.Pack: checking 3 .py files inside a report repo invokes ast-grep ONCE.
+	repDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repDir, "paper"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var repFiles []string
+	for i := range 3 {
+		p := filepath.Join(repDir, fmt.Sprintf("fig_%d.py", i))
+		if err := os.WriteFile(p, []byte("LOCK = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		repFiles = append(repFiles, p)
+	}
+	resetLog()
+	out.Reset()
+	errBuf.Reset()
+	code = lint.Run(append([]string{"check", "--json"}, repFiles...), []lint.Pack{report.New()}, []string{"cue", "betterleaks"}, engine.ScanSecrets, nil, &out, &errBuf)
+	if code != 1 {
+		t.Fatalf("expected exit 1 for 3 bad report files, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	if calls := countCalls(); calls != 1 {
+		t.Fatalf("expected report.Pack to invoke ast-grep 1 time for 3 .py files, got %d", calls)
+	}
+	diags = nil
+	if err := json.Unmarshal(out.Bytes(), &diags); err != nil || len(diags) != 3 {
+		t.Fatalf("expected 3 batched report diagnostics, got len=%d err=%v out=%q", len(diags), err, out.String())
+	}
+
+	// 3. dlt.Pack: 2 pipeline-config files + 2 embedded/import-dlt files invoke ast-grep 2 times (once per bucket, not 4).
+	dltPipeDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dltPipeDir, ".dlt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dltPipeDir, ".dlt", "config.toml"), []byte("[runtime]\ndlthub_telemetry = false\n[load]\ndelete_completed_jobs = true\n[pipelines.promote]\ndestination_type = 'duckdb'\ndataset_name = 'mart'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dltEmbDir := t.TempDir()
+	var dltFiles []string
+	for i := range 2 {
+		p := filepath.Join(dltPipeDir, fmt.Sprintf("pipe_%d.py", i))
+		if err := os.WriteFile(p, []byte("import dlt\np = dlt.pipeline('promote', destination='duckdb', dataset_name='mart')\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dltFiles = append(dltFiles, p)
+	}
+	for i := range 2 {
+		p := filepath.Join(dltEmbDir, fmt.Sprintf("emb_%d.py", i))
+		if err := os.WriteFile(p, []byte("import dlt\np = dlt.pipeline('promote', destination='duckdb', dataset_name='mart', dev_mode=True)\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dltFiles = append(dltFiles, p)
+	}
+	resetLog()
+	out.Reset()
+	errBuf.Reset()
+	code = lint.Run(append([]string{"check", "--json"}, dltFiles...), []lint.Pack{dlt.New()}, []string{"cue", "betterleaks"}, engine.ScanSecrets, nil, &out, &errBuf)
+	if code != 1 {
+		t.Fatalf("expected exit 1 for dlt batch with dev_mode=True, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	if calls := countCalls(); calls != 2 {
+		t.Fatalf("expected dlt.Pack to invoke ast-grep 2 times (1 per ruleset bucket) for 4 .py files, got %d", calls)
+	}
+	diags = nil
+	if err := json.Unmarshal(out.Bytes(), &diags); err != nil {
+		t.Fatalf("invalid dlt batch JSON %q: %v", out.String(), err)
+	}
+	// 2 advisory overrides from pipeline bucket + 2 dev_mode errors from embedded bucket (embedded bucket skips override rule).
+	var advCount, errCount int
+	for _, d := range diags {
+		if d.RuleID == "dlt-pipeline-overrides-config" && d.Severity == diag.SeverityAdvisory {
+			advCount++
+		}
+		if d.RuleID == "dlt-hardcoded-dev-mode" && d.Severity == diag.SeverityError {
+			errCount++
+		}
+	}
+	if advCount != 2 || errCount != 2 {
+		t.Fatalf("expected 2 advisories (pipeline bucket only) and 2 dev_mode errors (embedded bucket), got adv=%d err=%d diags=%+v", advCount, errCount, diags)
+	}
+}
+
+func TestCLIPyprojectDiffScoping(t *testing.T) {
+	packs := []lint.Pack{python.New()}
+	inProcess := []string{"cue", "betterleaks"}
+	tmp := t.TempDir()
+
+	git := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command("git", append([]string{"-C", tmp}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+	}
+	run := func(args ...string) (int, string) {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		code := lint.Run(args, packs, inProcess, engine.ScanSecrets, nil, &out, &errBuf)
+		if errBuf.Len() > 0 {
+			t.Fatalf("%v stderr=%q", args, errBuf.String())
+		}
+		return code, out.String()
+	}
+
+	base := "[project]\nname = \"demo\"\nversion = \"0.5.0\"\n\n[tool.ruff.lint]\nselect = [\"E\", \"F\"]\n"
+	p := filepath.Join(tmp, "pyproject.toml")
+	if err := os.WriteFile(p, []byte(base), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git("init", "-q", "-b", "main")
+	git("config", "user.email", "test@example.com")
+	git("config", "user.name", "Test")
+	git("add", "pyproject.toml")
+	git("commit", "-q", "-m", "base")
+	git("checkout", "-q", "-b", "feat")
+	t.Chdir(tmp)
+
+	// Version bump: --changed downgrades untouched [tool.ruff] to advisory (exit 0);
+	// explicit file args and `plumb python .` stay full error (exit 1).
+	bumped := strings.Replace(base, "0.5.0", "0.6.0", 1)
+	if err := os.WriteFile(p, []byte(bumped), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := run("check", "--changed"); code != 0 || !strings.Contains(out, "advisory [python/ruff-no-bare-select]") || !strings.Contains(out, "untouched [tool.ruff] section") || strings.Contains(out, "error [") {
+		t.Fatalf("check --changed on version bump: code=%d out=%q", code, out)
+	}
+	for _, args := range [][]string{{"check", "pyproject.toml"}, {"python", "--no-secrets", "."}} {
+		if code, out := run(args...); code != 1 || !strings.Contains(out, "error [python/ruff-no-bare-select]") {
+			t.Fatalf("%v should exit 1 with error: code=%d out=%q", args, code, out)
+		}
+	}
+
+	// Committed version bump -> --branch main downgrades to advisory (exit 0).
+	git("add", "pyproject.toml")
+	git("commit", "-q", "-m", "bump version")
+	if code, out := run("check", "--branch", "main"); code != 0 || !strings.Contains(out, "advisory [python/ruff-no-bare-select]") {
+		t.Fatalf("check --branch main on version bump: code=%d out=%q", code, out)
+	}
+
+	// Committed [tool.ruff.lint] edit -> --branch main fails with error (exit 1).
+	if err := os.WriteFile(p, []byte(strings.Replace(bumped, `["E", "F"]`, `["E", "F", "I"]`, 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "pyproject.toml")
+	git("commit", "-q", "-m", "edit ruff")
+	if code, out := run("check", "--branch", "main"); code != 1 || !strings.Contains(out, "error [python/ruff-no-bare-select]") {
+		t.Fatalf("check --branch main after ruff edit: code=%d out=%q", code, out)
+	}
+}

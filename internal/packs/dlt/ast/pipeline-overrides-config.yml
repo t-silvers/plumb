@@ -1,0 +1,24 @@
+id: dlt-pipeline-overrides-config
+language: python
+severity: warning
+message: Hardcoding destination, dataset_name, or pipelines_dir in dlt.pipeline(...) conflicts with [pipelines.<name>] in .dlt/config.toml.
+note: >-
+  Prefer config-driven `dlt.pipeline(pipeline_name=...)` backed by .dlt/config.toml and
+  DLT_DATA_DIR/DLT_LOCAL_DIR from mise.toml so [pipelines.<name>] does not become decorative.
+  If this module intentionally embeds an ephemeral pipeline, remove [pipelines.<name>] from .dlt/config.toml.
+ignores:
+  - "**/tests/**"
+  - "**/test_*.py"
+rule:
+  kind: call
+  all:
+    - has:
+        field: function
+        regex: (^|\.)pipeline$
+    - has:
+        kind: argument_list
+        has:
+          kind: keyword_argument
+          has:
+            field: name
+            regex: ^(destination|dataset_name|pipelines_dir)$

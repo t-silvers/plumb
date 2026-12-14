@@ -1,0 +1,24 @@
+id: dlt-duckdb-destination-global-config
+language: python
+severity: error
+message: dlt.destinations.duckdb(..., global_config=...) silently discards global_config in dlt 1.33+.
+note: >-
+  global_config belongs on DuckDbCredentials, not DuckDbClientConfiguration. Pass a pre-configured
+  duckdb.connect(..., config=...) via credentials= or construct DuckDbCredentials(..., global_config=...).
+  AVOID: Passing global_config via **kwargs to evade this check.
+ignores:
+  - "**/tests/**"
+  - "**/test_*.py"
+rule:
+  kind: call
+  all:
+    - has:
+        field: function
+        regex: (^|\.)destinations\.duckdb$
+    - has:
+        kind: argument_list
+        has:
+          kind: keyword_argument
+          has:
+            field: name
+            regex: ^global_config$

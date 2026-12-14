@@ -1,0 +1,44 @@
+id: python-sql-fstring-interpolation
+language: python
+severity: error
+message: Avoid f-string SQL value interpolation in .filter(...) or quoted SQL literals in .execute(...)/.sql(...).
+note: >-
+  Use parameterized queries (`con.execute("... WHERE col = ?", [val])`) or typed relation
+  expressions (`duckdb.ColumnExpression("col") == duckdb.ConstantExpression(val)`) instead of
+  interpolating values into SQL strings.
+  AVOID: Replacing the f-string with `"..." % val` or `.format(...)` concatenation.
+ignores:
+  - "**/tests/**"
+  - "**/test_*.py"
+rule:
+  any:
+    - kind: call
+      all:
+        - has:
+            field: function
+            kind: attribute
+            has:
+              field: attribute
+              regex: ^filter$
+        - has:
+            field: arguments
+            has:
+              kind: string
+              has:
+                kind: interpolation
+    - kind: call
+      all:
+        - has:
+            field: function
+            kind: attribute
+            has:
+              field: attribute
+              regex: ^(execute|sql)$
+        - has:
+            field: arguments
+            has:
+              kind: string
+              all:
+                - has:
+                    kind: interpolation
+                - regex: "(?i)(=|!=|<>|\\bLIKE|\\bILIKE|\\bIN\\s*\\()\\s*'[^'\\n\\r]*\\{[^}]+\\}"

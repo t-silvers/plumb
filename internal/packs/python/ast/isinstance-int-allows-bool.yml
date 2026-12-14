@@ -1,0 +1,52 @@
+id: python-isinstance-int-allows-bool
+language: python
+severity: error
+message: isinstance(..., int) matches bool (True/False) because bool subclasses int in Python.
+note: >-
+  Use msgspec.Struct(frozen=True) with strict=True for parsed data, or guard explicitly with
+  `isinstance(x, int) and not isinstance(x, bool)` (or `not isinstance(x, bool) and isinstance(x, ...)`).
+ignores:
+  - "**/tests/**"
+  - "**/test_*.py"
+rule:
+  kind: call
+  all:
+    - any:
+        - pattern: isinstance($X, int)
+        - all:
+            - has:
+                field: function
+                regex: ^isinstance$
+            - has:
+                field: arguments
+                has:
+                  kind: tuple
+                  has:
+                    kind: identifier
+                    regex: ^int$
+        - all:
+            - has:
+                field: function
+                regex: ^isinstance$
+            - has:
+                field: arguments
+                has:
+                  kind: binary_operator
+                  has:
+                    kind: identifier
+                    regex: ^int$
+                    stopBy: end
+    - not:
+        inside:
+          kind: boolean_operator
+          stopBy: end
+          any:
+            - has:
+                pattern: isinstance($_, bool)
+                stopBy: end
+            - has:
+                pattern: type($_) is bool
+                stopBy: end
+            - has:
+                pattern: type($_) is not bool
+                stopBy: end

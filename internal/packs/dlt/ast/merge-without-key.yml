@@ -1,0 +1,47 @@
+id: dlt-merge-without-key
+language: python
+severity: error
+message: write_disposition="merge" without primary_key or merge_key silently falls back to append.
+note: >-
+  Declare explicit primary_key=... or merge_key=... on the resource/transformer,
+  or switch write_disposition to "replace" or "append".
+  AVOID: Adding a synthetic row-index key or silencing this rule without a real natural key.
+ignores:
+  - "**/tests/**"
+  - "**/test_*.py"
+rule:
+  kind: call
+  all:
+    - has:
+        field: function
+        regex: (^|\.)(resource|transformer)$
+    - has:
+        kind: argument_list
+        has:
+          kind: keyword_argument
+          all:
+            - has:
+                field: name
+                regex: ^write_disposition$
+            - has:
+                field: value
+                any:
+                  - regex: ^['"]merge['"]$
+                  - kind: dictionary
+                    has:
+                      kind: pair
+                      all:
+                        - has:
+                            field: key
+                            regex: ^['"]disposition['"]$
+                        - has:
+                            field: value
+                            regex: ^['"]merge['"]$
+    - not:
+        has:
+          kind: argument_list
+          has:
+            kind: keyword_argument
+            has:
+              field: name
+              regex: ^(primary_key|merge_key)$

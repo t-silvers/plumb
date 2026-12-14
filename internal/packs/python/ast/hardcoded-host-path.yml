@@ -1,0 +1,13 @@
+id: python-hardcoded-host-path
+language: python
+severity: error
+message: Hardcoded host-specific filesystem path (/Users, /Volumes, /home, /scratch) in committed Python code.
+note: >-
+  Accept paths via CLI arguments, config files, or environment variables instead of
+  embedding machine-local mount paths in source code.
+ignores:
+  - "**/tests/**"
+  - "**/test_*.py"
+rule:
+  kind: string_content
+  regex: (^|file://)(/Users/|/Volumes(/|$)|/home/|/scratch/)

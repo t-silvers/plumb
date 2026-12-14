@@ -1,0 +1,75 @@
+version: '3'
+
+vars:
+  BIN: "{{.ROOT_DIR}}/bin"
+
+tasks:
+  format:
+    desc: Format Go files and mise.toml
+    cmds:
+      - gofmt -w .
+      - mise fmt
+
+  lint:
+    desc: Run format, mise, and Go static checks
+    cmds:
+      - mise fmt --check
+      - test -z "$(gofmt -l .)"
+      - go vet ./...
+
+  test:ast:
+    desc: Run native ast-grep rule tests
+    cmds:
+      - ast-grep test -c internal/packs/dlt/sgconfig.yml --skip-snapshot-tests
+      - ast-grep test -c internal/packs/python/sgconfig.yml --skip-snapshot-tests
+      - ast-grep test -c internal/packs/report/sgconfig.yml --skip-snapshot-tests
+
+  test:go:
+    desc: Run Go tests
+    cmds:
+      - gotestsum --format pkgname -- ./...
+
+  test:
+    desc: Run all test suites
+    cmds:
+      - task: test:ast
+      - task: test:go
+
+  build:
+    desc: Build plumb binary into bin/plumb
+    vars:
+      VERSION:
+        sh: git describe --tags --always --dirty 2>/dev/null || echo dev
+    cmds:
+      - go build -ldflags "-X main.version={{.VERSION}}" -o bin/plumb ./cmd/plumb
+
+  install:
+    desc: Build plumb and symlink into ~/.local/bin/plumb
+    deps: [build]
+    vars:
+      TARGET: '{{.HOME}}/.local/bin/plumb'
+      MISE_SHIM: '{{.HOME}}/.local/share/mise/shims/plumb'
+    cmds:
+      - mkdir -p "{{.HOME}}/.local/bin"
+      - ln -sf "{{.BIN}}/plumb" "{{.TARGET}}"
+      - cmd: 'echo "warning: $(command -v plumb) precedes {{.TARGET}} on PATH (local dev build is shadowed)" >&2'
+        silent: true
+        if: 'active=$(command -v plumb 2>/dev/null) && [ -n "$active" ] && [ "$active" != "{{.TARGET}}" ]'
+      - cmd: 'echo "note: {{.TARGET}} overrides mise''s plumb shim; run ''task uninstall'' when switching back to mise upgrades" >&2'
+        silent: true
+        if: '[ "$(command -v plumb 2>/dev/null)" = "{{.TARGET}}" ] && [ -x "{{.MISE_SHIM}}" ]'
+
+  uninstall:
+    desc: Remove the ~/.local/bin/plumb local dev symlink
+    vars:
+      TARGET: '{{.HOME}}/.local/bin/plumb'
+    status:
+      - '! test -L "{{.TARGET}}"'
+    cmds:
+      - rm "{{.TARGET}}"
+
+  check:
+    desc: Run full offline quality checks
+    cmds:
+      - task: lint
+      - task: test

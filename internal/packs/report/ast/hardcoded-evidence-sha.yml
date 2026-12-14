@@ -1,0 +1,13 @@
+id: report-hardcoded-evidence-sha
+language: python
+severity: error
+message: Hardcoded 64-hex SHA-256 digest in report Python source; move freeze-locks to declarative evidence.lock.json.
+note: >-
+  Keep runtime report modules data-driven and free of hardcoded snapshot digests.
+  Pin frozen release hashes in evidence.lock.json and load/verify them declaratively.
+ignores:
+  - "**/tests/**"
+  - "**/test_*.py"
+rule:
+  kind: string_content
+  regex: ^[0-9a-fA-F]{64}$

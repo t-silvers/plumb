@@ -1,0 +1,59 @@
+id: dlt-merge-without-key
+valid:
+  - '@dlt.resource(write_disposition="merge", primary_key="id")'
+  - '@dlt.resource(write_disposition="merge", merge_key="updated_at")'
+  - '@dlt.resource(write_disposition="replace")'
+  - 'pipeline.run(src, write_disposition="merge")'
+  - 'src.apply_hints(write_disposition="merge")'
+invalid:
+  - '@dlt.resource(write_disposition="merge")'
+  - "@dlt.resource(write_disposition='merge')"
+  - '@dlt.transformer(write_disposition={"disposition": "merge", "strategy": "upsert"})'
+---
+id: dlt-hardcoded-dev-mode
+valid:
+  - 'dlt.pipeline("demo", dev_mode=False)'
+  - 'dlt.pipeline("demo")'
+invalid:
+  - 'dlt.pipeline("demo", dev_mode=True)'
+  - 'dlt.pipeline("demo", full_refresh=True)'
+---
+id: dlt-committed-add-limit
+valid:
+  - 'pipeline.run(source())'
+invalid:
+  - 'source().add_limit(10)'
+---
+id: dlt-duckdb-destination-global-config
+valid:
+  - 'dlt.destinations.duckdb(credentials=conn)'
+  - 'dlt.destinations.duckdb(DuckDbCredentials(db_path, global_config=cfg))'
+invalid:
+  - 'dlt.destinations.duckdb(str(db_path), global_config=cfg)'
+  - 'destinations.duckdb(db_path, global_config={"threads": 4})'
+---
+id: dlt-deprecated-telemetry-env
+valid:
+  - 'os.environ.setdefault("RUNTIME__DLTHUB_TELEMETRY", "false")'
+invalid:
+  - 'os.environ.setdefault("RUNTIME__DLT_TELEMETRY", "false")'
+  - "os.environ['RUNTIME__DLT_TELEMETRY'] = 'false'"
+---
+id: dlt-unchecked-pipeline-run
+valid:
+  - 'info = pipeline.run(source())'
+  - 'pipeline.run(source()).raise_on_failed_jobs()'
+  - 'subprocess.run(["echo", "ok"])'
+invalid:
+  - 'pipeline.run(source())'
+  - 'self.pipeline.run(rows)'
+  - 'dlt.pipeline("demo").run(source())'
+---
+id: dlt-pipeline-overrides-config
+valid:
+  - 'dlt.pipeline(pipeline_name="demo")'
+  - 'dlt.pipeline(pipeline_name=PIPELINE_NAME, **pipeline_kwargs)'
+invalid:
+  - 'dlt.pipeline(pipeline_name="promote", destination="duckdb")'
+  - 'dlt.pipeline("promote", dataset_name="mart")'
+  - 'dlt.pipeline("promote", pipelines_dir="/tmp/p")'

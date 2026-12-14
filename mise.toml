@@ -1,0 +1,10 @@
+min_version = "2026.9.7"
+
+[tools]
+ast-grep = "0.51.1"
+go = "1.27"
+gotestsum = "1.13.0"
+task = "3.55.0"
+
+[env]
+GOTOOLCHAIN = "local"

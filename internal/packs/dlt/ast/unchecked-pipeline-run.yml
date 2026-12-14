@@ -1,0 +1,20 @@
+id: dlt-unchecked-pipeline-run
+language: python
+severity: error
+message: Bare pipeline.run(...) discards LoadInfo without calling raise_on_failed_jobs().
+note: >-
+  Check load results with `pipeline.run(...).raise_on_failed_jobs()` or capture the returned
+  LoadInfo and call `info.raise_on_failed_jobs()` so failed load jobs fail loudly.
+  AVOID: Assigning to a throwaway `_ = pipeline.run(...)` without checking failed jobs.
+ignores:
+  - "**/tests/**"
+  - "**/test_*.py"
+rule:
+  all:
+    - any:
+        - pattern: pipeline.run($$$)
+        - pattern: self.pipeline.run($$$)
+        - pattern: dlt.pipeline($$$).run($$$)
+    - inside:
+        kind: expression_statement
+        stopBy: neighbor

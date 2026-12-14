@@ -1,0 +1,8 @@
+.DS_Store
+.task/
+bin/
+dist/
+mise.local.toml
+mise.*.local.toml
+.miserc.local.toml
+/plumb

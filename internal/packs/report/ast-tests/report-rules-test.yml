@@ -1,0 +1,7 @@
+id: report-hardcoded-evidence-sha
+valid:
+  - 'expected = lock["release_sha256"]'
+  - 'short_id = "deadbeef"'
+invalid:
+  - 'SNAPSHOT_SHA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"'
+  - 'digest = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"'

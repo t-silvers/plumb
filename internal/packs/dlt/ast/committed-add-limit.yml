@@ -1,0 +1,12 @@
+id: dlt-committed-add-limit
+language: python
+severity: error
+message: .add_limit(...) committed in non-test code silently truncates loads.
+note: >-
+  Keep .add_limit(...) strictly in scratch probes or tests, never in committed pipelines.
+  AVOID: Replacing .add_limit(N) with a hardcoded islice/head cap in production extractors.
+ignores:
+  - "**/tests/**"
+  - "**/test_*.py"
+rule:
+  pattern: $OBJ.add_limit($$$ARGS)

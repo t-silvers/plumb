@@ -1,0 +1,10 @@
+id: dlt-deprecated-telemetry-env
+language: python
+severity: error
+message: RUNTIME__DLT_TELEMETRY is a typo; dlt reads RUNTIME__DLTHUB_TELEMETRY.
+note: >-
+  Replace RUNTIME__DLT_TELEMETRY with RUNTIME__DLTHUB_TELEMETRY, or configure
+  [runtime] dlthub_telemetry = false in .dlt/config.toml.
+rule:
+  kind: string
+  regex: ^['"]RUNTIME__DLT_TELEMETRY['"]$
