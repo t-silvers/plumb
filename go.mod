@@ -5,6 +5,8 @@ go 1.27.3
 require (
 	cuelang.org/go v0.18.0
 	github.com/betterleaks/betterleaks/v2 v2.0.0-rc.18
+	go.yaml.in/yaml/v3 v3.0.6
+	mvdan.cc/sh/v3 v3.15.0
 )
 
 require (
@@ -38,7 +40,6 @@ require (
 	github.com/sorairolake/lzip-go v0.3.8 // indirect
 	github.com/spf13/afero v1.15.0 // indirect
 	github.com/ulikunitz/xz v0.5.15 // indirect
-	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	go4.org v0.0.0-20260112195520-a5071408f32f // indirect
 	golang.org/x/net v0.63.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect

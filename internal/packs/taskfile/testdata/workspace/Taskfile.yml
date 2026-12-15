@@ -1,0 +1,14 @@
+version: '3'
+
+includes:
+  ops: ./ops/tasks.yml
+  sub: ./sub
+  tf: ./taskfiles/ops.yml
+
+vars:
+  APP: ok
+
+env:
+  MODE: ok
+
+dotenv: [.env]

@@ -1,0 +1,6 @@
+version: '3'
+
+includes:
+  catalog:
+    taskfile: ./Taskfile.yml
+    flatten: true

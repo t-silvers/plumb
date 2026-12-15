@@ -1,0 +1,9 @@
+version: '3'
+
+env:
+  SUB_LEAK: '1'
+
+tasks:
+  hi:
+    desc: Say hi
+    cmds: [echo hi]

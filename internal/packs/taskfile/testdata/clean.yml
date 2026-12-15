@@ -1,0 +1,29 @@
+version: '3'
+
+set: [errexit]
+
+vars:
+  APP: demo
+
+dotenv: [.env]
+
+tasks:
+  default: task --list
+  doctor: git --version
+
+  build:
+    desc: Build binary
+    cmds:
+      - echo {{.ROOT_DIR}}
+      - cmd: grep foo bar | wc -l
+        set: [pipefail]
+
+  helper:
+    internal: true
+    cmds: [echo ok]
+
+  run-target:
+    desc: Wildcard alias allows MATCH
+    aliases: [run:*]
+    cmds:
+      - echo {{.MATCH}}

@@ -38,6 +38,7 @@ plumb dlt .                                      # also checks $DLT_DATA_DIR/pip
 plumb dlt --pipelines-dir ./data/pipelines --duckdb ./data/dev.duckdb .
 plumb python .
 plumb report .
+plumb taskfile .
 
 plumb doctor [pack...]
 ```
@@ -69,6 +70,9 @@ Harness commands:
 Zero-config by design: policy stays in each repo's native configs (`pyproject.toml`, `mise.toml`), and diagnostics carry remediation hints.
 
 - **Diff-scoped `pyproject.toml`:** In `hook stop`, `check --changed`, and `check --branch`, untouched `[tool.ruff]` and `[tool.ty]` sections downgrade to `advisory` — so `version` bumps and `uv add` don't fail on unrelated lint config. New `pyproject.toml` files, explicit file args, and `plumb python .` enforce full `error`.
+- **Taskfile tiers:**
+  - `error` (blocking): `builtin-var-collision`, `mvdan-negated-pipeline`, `wildcard-shadowing`, `included-file-global-leak` (`dotenv`/`env`), and `redundant-devnull-in-check`.
+  - `advisory` (style & ergonomics): `unnecessary-single-quotes`, `spaced-go-template`, `field-order`, `defensive-pipefail`, `public-metadata`, and included top-level `vars:`.
 - **Python Ruff tiers:**
   - `error` (blocking): `extend-select` (no bare `select`), `E402`, `B905`, `PERF401`, and `[tool.ty.src]` `.agents` exclusion.
   - `advisory` (recommended): `C901`, `PLR0912`, `PLR0913`, `PLR0915`. Adopt incrementally on existing repos via `[tool.ruff.lint.per-file-ignores]` ratchets and exclude `tests/**`.
@@ -86,6 +90,7 @@ Rule definitions live in `internal/packs/<pack>/` (source of truth; see `plumb -
 | `openspec` | `openspec/config.yaml` and `Taskfile.yml` strict-validation wiring (skips gitignored `openspec/`) | CUE, `git check-ignore` |
 | `python` | `pyproject.toml` Ruff/`ty` hygiene, Habit Hooks & `jscpd` scoping, Python AST bug rules | Go/CUE, `ast-grep`, Betterleaks |
 | `report` | Quarto/TinyTeX toolchains, `Taskfile.yml`/`biome.json` wiring, Marimo single-import hygiene, freeze-lock guards | CUE, `ast-grep`, Betterleaks |
+| `taskfile` | `Taskfile.yml`, `Taskfile.*.yml`, and `taskfiles/**/*.yml` built-in var collisions, `mvdan/sh` negated pipelines, wildcard shadowing, included-file leaks, redundant `/dev/null`, and style | YAML (`yaml/v3`), `mvdan/sh` |
 
 ## Development
 

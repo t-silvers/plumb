@@ -13,6 +13,7 @@ import (
 	"github.com/t-silvers/plumb/internal/packs/openspec"
 	"github.com/t-silvers/plumb/internal/packs/python"
 	"github.com/t-silvers/plumb/internal/packs/report"
+	"github.com/t-silvers/plumb/internal/packs/taskfile"
 )
 
 var version = "dev"
@@ -39,6 +40,7 @@ func main() {
 		openspec.New(),
 		python.New(),
 		report.New(),
+		taskfile.New(),
 	}
 	inProcess := []string{"cue", "betterleaks"}
 	os.Exit(lint.Run(os.Args[1:], packs, inProcess, engine.ScanSecrets, os.Stdin, os.Stdout, os.Stderr))

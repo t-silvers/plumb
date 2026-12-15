@@ -45,19 +45,19 @@ tasks:
 
   install:
     desc: Build plumb and symlink into ~/.local/bin/plumb
-    deps: [build]
     vars:
       TARGET: '{{.HOME}}/.local/bin/plumb'
       MISE_SHIM: '{{.HOME}}/.local/share/mise/shims/plumb'
+    deps: [build]
     cmds:
       - mkdir -p "{{.HOME}}/.local/bin"
       - ln -sf "{{.BIN}}/plumb" "{{.TARGET}}"
       - cmd: 'echo "warning: $(command -v plumb) precedes {{.TARGET}} on PATH (local dev build is shadowed)" >&2'
         silent: true
-        if: 'active=$(command -v plumb 2>/dev/null) && [ -n "$active" ] && [ "$active" != "{{.TARGET}}" ]'
+        if: active=$(command -v plumb) && [ -n "$active" ] && [ "$active" != "{{.TARGET}}" ]
       - cmd: 'echo "note: {{.TARGET}} overrides mise''s plumb shim; run ''task uninstall'' when switching back to mise upgrades" >&2'
         silent: true
-        if: '[ "$(command -v plumb 2>/dev/null)" = "{{.TARGET}}" ] && [ -x "{{.MISE_SHIM}}" ]'
+        if: '[ "$(command -v plumb)" = "{{.TARGET}}" ] && [ -x "{{.MISE_SHIM}}" ]'
 
   uninstall:
     desc: Remove the ~/.local/bin/plumb local dev symlink

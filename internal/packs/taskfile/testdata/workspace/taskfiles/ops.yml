@@ -1,0 +1,19 @@
+version: '3'
+
+vars:
+  LEAK_VAR: val
+
+env:
+  LEAK_ENV: val
+
+dotenv: [.env]
+
+tasks:
+  run:
+    desc: Run ops
+    vars:
+      LOCAL_VAR: ok
+    env:
+      LOCAL_ENV: ok
+    dotenv: [.env.local]
+    cmds: [echo ok]

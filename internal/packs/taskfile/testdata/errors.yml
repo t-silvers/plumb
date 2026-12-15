@@ -1,0 +1,44 @@
+version: '3'
+
+vars:
+  TASK: bad # expect: error taskfile/builtin-var-collision
+  ROOT_SH:
+    sh: '! echo a | grep b' # expect: error taskfile/mvdan-negated-pipeline
+
+tasks:
+  alias-holder:
+    desc: Wildcard via alias
+    aliases: [x:*]
+    cmds: [echo x]
+
+  x:y:*: # expect: error taskfile/wildcard-shadowing
+    desc: Shadowed by alias
+    cmds: [echo xy]
+
+  bad-checks:
+    desc: Built-in, negated pipe, and check devnull wiring
+    vars:
+      REF_MATCH:
+        ref: index .MATCH 0 # expect: error taskfile/builtin-var-collision
+    requires:
+      vars:
+        - CLI_ASSUME_YES # expect: error taskfile/builtin-var-collision
+    preconditions:
+      - command -v jq >/dev/null # expect: error taskfile/redundant-devnull-in-check
+    if: command -v rg &>/dev/null # expect: error taskfile/redundant-devnull-in-check
+    status:
+      - grep -q ok file 2>/dev/null # expect: error taskfile/redundant-devnull-in-check
+    cmds:
+      - echo {{.MATCH}} # expect: error taskfile/builtin-var-collision
+      - defer: '! e | f' # expect: error taskfile/mvdan-negated-pipeline
+      - cmd: echo hi
+        if: test -f x 2>/dev/null # expect: error taskfile/redundant-devnull-in-check
+
+  singular-cmd:
+    desc: Singular cmd wiring
+    cmd:
+      cmd: '! g | h' # expect: error taskfile/mvdan-negated-pipeline
+      set: [pipefail]
+
+  doctor:
+    - cmd: '! i | j' # expect: error taskfile/mvdan-negated-pipeline

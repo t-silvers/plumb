@@ -1,0 +1,26 @@
+version: '3'
+
+set: [pipefail] # expect: advisory taskfile/defensive-pipefail
+
+tasks:
+  'build': # expect: advisory taskfile/unnecessary-single-quotes
+    aliases: [b]
+    desc: Build app. # expect: advisory taskfile/field-order, advisory taskfile/public-metadata
+    set: [pipefail] # expect: advisory taskfile/defensive-pipefail
+    cmds:
+      - cmd: echo {{ .X }} # expect: advisory taskfile/spaced-go-template
+        set: [pipefail] # expect: advisory taskfile/defensive-pipefail
+      - cmd: '{{if .A}}if true; then{{end}} echo hi | cat {{if .A}}fi{{end}}'
+        set: [pipefail]
+
+  bad_name: # expect: advisory taskfile/public-metadata
+    desc: Bad task name
+    cmds: [echo ok]
+
+  missing-desc: # expect: advisory taskfile/public-metadata
+    cmds: [echo ok]
+
+  shorthand-public: echo no desc # expect: advisory taskfile/public-metadata
+
+vars: # expect: advisory taskfile/field-order
+  FLOW: {KEY: 'val'} # expect: advisory taskfile/unnecessary-single-quotes
