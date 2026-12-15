@@ -14,7 +14,9 @@ import (
 	"github.com/betterleaks/betterleaks/v2/config"
 	"github.com/betterleaks/betterleaks/v2/report"
 	"github.com/betterleaks/betterleaks/v2/scan"
+	"github.com/betterleaks/betterleaks/v2/sources"
 	"github.com/betterleaks/betterleaks/v2/sources/filesystem"
+	"github.com/betterleaks/betterleaks/v2/sources/prefilter"
 
 	"github.com/t-silvers/plumb/internal/diag"
 )
@@ -70,17 +72,30 @@ var secretKeyWords = map[string]bool{
 	"tokens":      true,
 }
 
-var defaultScanner = sync.OnceValues(func() (*scan.Scanner, error) {
+type secretEngine struct {
+	scanner   *scan.Scanner
+	prefilter sources.PrefilterFunc
+}
+
+var defaultScanner = sync.OnceValues(func() (*secretEngine, error) {
 	cfg, err := config.Default()
 	if err != nil {
 		return nil, err
 	}
-	return scan.New(cfg)
+	scanner, err := scan.New(cfg)
+	if err != nil {
+		return nil, err
+	}
+	skip, err := prefilter.Compile(cfg.PrefilterExpr, prefilter.Options{})
+	if err != nil {
+		return nil, err
+	}
+	return &secretEngine{scanner: scanner, prefilter: skip}, nil
 })
 
 // ScanSecrets runs Betterleaks on a file or directory, skipping gitignored files in Git repos.
 func ScanSecrets(target string, r *diag.Reporter) error {
-	scanner, err := defaultScanner()
+	eng, err := defaultScanner()
 	if err != nil {
 		return err
 	}
@@ -89,11 +104,11 @@ func ScanSecrets(target string, r *diag.Reporter) error {
 		return err
 	}
 	if !info.IsDir() {
-		return scanPath(scanner, target, r)
+		return scanPath(eng, target, r)
 	}
 	if files, ok := gitVisibleFiles(target); ok {
 		for _, f := range files {
-			if err := scanPath(scanner, f, r); err != nil {
+			if err := scanPath(eng, f, r); err != nil {
 				return err
 			}
 		}
@@ -114,19 +129,20 @@ func ScanSecrets(target string, r *diag.Reporter) error {
 		if !d.Type().IsRegular() {
 			return nil
 		}
-		return scanPath(scanner, p, r)
+		return scanPath(eng, p, r)
 	})
 }
 
-func scanPath(scanner *scan.Scanner, path string, r *diag.Reporter) error {
+func scanPath(eng *secretEngine, path string, r *diag.Reporter) error {
 	if isBinaryFile(path) {
 		return nil
 	}
 	src := &filesystem.Files{
 		Path:        path,
+		Prefilter:   eng.prefilter,
 		MaxFileSize: maxSecretFileBytes,
 	}
-	_, err := scanner.Scan(context.Background(), src, func(h report.Finding) error {
+	_, err := eng.scanner.Scan(context.Background(), src, func(h report.Finding) error {
 		if h.RuleID == "generic-api-key" && isNonSecretKeyFinding(h) {
 			return nil
 		}

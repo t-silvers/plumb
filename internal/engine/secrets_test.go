@@ -2,6 +2,7 @@ package engine_test
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -96,6 +97,66 @@ func TestScanSecretsNonSecretKeyAllowlist(t *testing.T) {
 	for _, tc := range leaks {
 		if r := scanText(t, "leak.py", tc.line+"\n"); !r.HasErrors() || !strings.Contains(r.String(), tc.wantRule) {
 			t.Errorf("%q: want %s, got %q", tc.line, tc.wantRule, r.String())
+		}
+	}
+}
+
+func TestScanSecretsRespectsBuiltInPrefilter(t *testing.T) {
+	// Betterleaks's built-in prefilter skips lockfiles and Go module checksums (e.g. go.sum)
+	// in both single-file and directory scans while still scanning regular source files.
+	const sumHash = "uW7XQbcu1eoiQS7uMJvLOjPMl04bTbmY1VeRPxvbspI="
+	const lockTok = "aB3dE5fG7hI9jK1mN3pQ5rS7tU9vW1xY"
+	goSumLine := "golang.org/x/oauth2 v0.38.0 h1:" + sumHash + "\n"
+	// Control: the same line triggers generic-api-key in a non-prefiltered file, proving prefiltering works.
+	if r := scanText(t, "checksums.txt", goSumLine); !r.HasErrors() || !strings.Contains(r.String(), "secrets/generic-api-key") {
+		t.Fatalf("expected control checksums.txt to trigger generic-api-key, got %q", r.String())
+	}
+	if r := scanText(t, "go.sum", goSumLine); r.HasErrors() {
+		t.Fatalf("go.sum checksum should be prefiltered: %q", r.String())
+	}
+
+	dir := t.TempDir()
+	for name, body := range map[string]string{
+		"go.sum":            goSumLine,
+		"package-lock.json": `{"oauth_token": "` + lockTok + `"}`,
+		"poetry.lock":       `token = "` + lockTok + "\"\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := diag.NewReporter()
+	if err := engine.ScanSecrets(dir, r); err != nil || r.HasErrors() {
+		t.Fatalf("prefiltered lockfiles in dir should pass: err=%v out=%q", err, r.String())
+	}
+
+	// Non-prefiltered file in the same directory still reports real leaks.
+	fakePAT := "ghp_" + "aB3dE5fG7hI9jK1mN3pQ5rS7tU9vW1xY3zA5"
+	if err := os.WriteFile(filepath.Join(dir, "app.go"), []byte("const tok = \""+fakePAT+"\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r = diag.NewReporter()
+	if err := engine.ScanSecrets(dir, r); err != nil || !r.HasErrors() || !strings.Contains(r.String(), "github-pat") {
+		t.Fatalf("expected github-pat in app.go: err=%v out=%q", err, r.String())
+	}
+
+	// Relative path and git-tracked go.sum (gitVisibleFiles code path) are also prefiltered.
+	if _, err := exec.LookPath("git"); err == nil {
+		gitDir := t.TempDir()
+		if out, err := exec.Command("git", "init", "-q", gitDir).CombinedOutput(); err != nil {
+			t.Fatalf("git init: %v (%s)", err, out)
+		}
+		if err := os.WriteFile(filepath.Join(gitDir, "go.sum"), []byte(goSumLine), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r = diag.NewReporter()
+		if err := engine.ScanSecrets(gitDir, r); err != nil || r.HasErrors() {
+			t.Fatalf("git-visible go.sum should be prefiltered: err=%v out=%q", err, r.String())
+		}
+		t.Chdir(gitDir)
+		r = diag.NewReporter()
+		if err := engine.ScanSecrets("go.sum", r); err != nil || r.HasErrors() {
+			t.Fatalf("relative go.sum should be prefiltered: err=%v out=%q", err, r.String())
 		}
 	}
 }
