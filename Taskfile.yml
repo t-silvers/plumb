@@ -68,6 +68,11 @@ tasks:
     cmds:
       - rm "{{.TARGET}}"
 
+  check:fast:
+    desc: Run fast semantic Go checks
+    cmds:
+      - go vet ./...
+
   check:
     desc: Run full offline quality checks
     cmds:

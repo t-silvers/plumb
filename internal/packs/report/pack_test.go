@@ -121,7 +121,6 @@ tasks:
 		"_requires_quarto_render_task",
 		"_requires_marimo_check",
 		"_requires_notebook_task",
-		"_requires_exclude_beads",
 		"duplicate 'import marimo'",
 		"report-hardcoded-evidence-sha",
 	} {
@@ -135,14 +134,17 @@ tasks:
 		"report/taskfile-quarto-render",
 		"report/taskfile-marimo-check",
 		"report/taskfile-marimo-run",
-		"report/biome-exclude-beads",
-		"report/biome-exclude-agents",
-		"report/biome-exclude-openspec",
 		"report/marimo-duplicate-import",
 		"report-hardcoded-evidence-sha",
 	} {
 		if !hasRule(r, wantRule) {
 			t.Errorf("expected rule %q in report output:\n%s", wantRule, r.String())
+		}
+	}
+	// Biome validation moved to the standalone biome pack (no duplicate report/biome-* rules).
+	for _, d := range r.Diagnostics() {
+		if strings.HasPrefix(d.RuleID, "report/biome-") {
+			t.Errorf("unexpected duplicate biome rule in report pack: %+v", d)
 		}
 	}
 

@@ -263,3 +263,16 @@ func TestPythonHabitHooksJscpdAndAST(t *testing.T) {
 	assertRules(t, checkSingle(t, "mod.py", badPy),
 		[]string{"python-hardcoded-host-path", "python-isinstance-int-allows-bool", "python-sql-fstring-interpolation"}, nil)
 }
+
+func TestPythonAuditDirStandaloneJscpdWithoutASTGrep(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, ".jscpd.json"), `{"path": ["."]}`)
+	t.Setenv("PATH", t.TempDir())
+
+	r := diag.NewReporter()
+	ran, err := python.New().AuditDir(dir, r)
+	if err != nil || !ran {
+		t.Fatalf("expected .jscpd.json AuditDir to run without ast-grep, ran=%v err=%v", ran, err)
+	}
+	assertRules(t, r, []string{"python/jscpd-ignore-required"}, nil)
+}

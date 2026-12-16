@@ -34,6 +34,39 @@ func (Pack) Summary() string {
 }
 func (Pack) Tools() []lint.ToolCheck { return nil }
 
+var _ lint.AuditPack = Pack{}
+
+func (Pack) AuditDir(dir string, r *diag.Reporter) (bool, error) {
+	specDir := filepath.Join(dir, "openspec")
+	if sinfo, err := os.Stat(specDir); err != nil || !sinfo.IsDir() {
+		return false, nil
+	}
+	if isOpenSpecGitignored(dir) {
+		return false, nil
+	}
+	cfg := filepath.Join(specDir, "config.yaml")
+	if _, err := os.Stat(cfg); err == nil {
+		if err := configRules.Validate(cfg, r); err != nil {
+			return true, err
+		}
+	} else {
+		r.Emit(diag.Diagnostic{
+			Path:     dir,
+			RuleID:   "openspec/missing-config",
+			Severity: diag.SeverityError,
+			Message:  "missing openspec/config.yaml",
+			Hint:     "Create openspec/config.yaml with 'schema: spec-driven' and project-specific 'context:' or 'rules:'.",
+		})
+	}
+	tf := filepath.Join(dir, "Taskfile.yml")
+	if _, err := os.Stat(tf); err == nil {
+		if err := taskfileRules.Validate(tf, r); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
+}
+
 func (Pack) CheckFile(path string, r *diag.Reporter) error {
 	abs, err := filepath.Abs(path)
 	if err != nil {

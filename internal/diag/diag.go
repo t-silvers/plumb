@@ -84,12 +84,41 @@ func (r *Reporter) Errors() []Diagnostic {
 	return out
 }
 
+// TextOptions configures edge text rendering of recorded diagnostics.
+type TextOptions struct {
+	// ErrorsOnly omits SeverityAdvisory diagnostics when true.
+	ErrorsOnly bool
+	// DedupHints emits each unique (RuleID, trimmed Hint) block at most once
+	// while still printing every diagnostic location and message line.
+	DedupHints bool
+}
+
 // WriteText renders recorded diagnostics in a compact, human- and agent-readable text format.
 // When errorsOnly is true, SeverityAdvisory diagnostics are strictly omitted.
 func (r *Reporter) WriteText(w io.Writer, errorsOnly bool) error {
+	return r.WriteTextWithOptions(w, TextOptions{ErrorsOnly: errorsOnly})
+}
+
+// WriteTextWithOptions renders recorded diagnostics using opts.
+func (r *Reporter) WriteTextWithOptions(w io.Writer, opts TextOptions) error {
+	type hintKey struct{ ruleID, hint string }
+	var seen map[hintKey]bool
+	if opts.DedupHints {
+		seen = map[hintKey]bool{}
+	}
 	for _, d := range r.Diagnostics() {
-		if errorsOnly && d.Severity != SeverityError {
+		if opts.ErrorsOnly && d.Severity != SeverityError {
 			continue
+		}
+		if opts.DedupHints {
+			if h := strings.TrimSpace(d.Hint); h != "" {
+				k := hintKey{ruleID: d.RuleID, hint: h}
+				if seen[k] {
+					d.Hint = ""
+				} else {
+					seen[k] = true
+				}
+			}
 		}
 		if _, err := io.WriteString(w, Format(d)); err != nil {
 			return err

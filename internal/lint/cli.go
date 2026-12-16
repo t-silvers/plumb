@@ -28,6 +28,8 @@ func Run(args []string, packs []Pack, builtinTools []string, scanSecrets SecretS
 	}
 
 	switch args[0] {
+	case "audit":
+		return runAudit(args[1:], packs, scanSecrets, stdout, stderr)
 	case "check":
 		return runCheck(args[1:], packs, scanSecrets, stdout, stderr)
 	case "hook":
@@ -44,6 +46,63 @@ func Run(args []string, packs []Pack, builtinTools []string, scanSecrets SecretS
 		printUsage(stderr, packs)
 		return 2
 	}
+}
+
+func runAudit(args []string, packs []Pack, scanSecrets SecretScanner, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("plumb audit", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	noSecrets := flags.Bool("no-secrets", false, "skip Betterleaks secret scan")
+	jsonOut := flags.Bool("json", false, "emit diagnostics as JSON")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if flags.NArg() > 1 {
+		fmt.Fprintf(stderr, "error: expected at most one target directory (pass flags before the path): %v\n", flags.Args())
+		return 2
+	}
+	target := "."
+	if flags.NArg() == 1 {
+		target = flags.Arg(0)
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: path not found: %s\n", target)
+		return 2
+	}
+	if !info.IsDir() {
+		fmt.Fprintf(stderr, "error: %s is not a directory (pass a directory to `plumb audit` or use `plumb check <file>`)\n", target)
+		return 2
+	}
+
+	r := diag.NewReporter()
+	for _, p := range packs {
+		ap, ok := p.(AuditPack)
+		if !ok {
+			continue
+		}
+		if _, err := ap.AuditDir(target, r); err != nil {
+			fmt.Fprintf(stderr, "error: (%s): %v\n", p.Name(), err)
+			return 2
+		}
+	}
+	if !*noSecrets && scanSecrets != nil {
+		if err := scanSecrets(target, r); err != nil {
+			fmt.Fprintf(stderr, "error: (secrets): %v\n", err)
+			return 2
+		}
+	}
+	if *jsonOut {
+		_ = r.WriteJSON(stdout)
+	} else {
+		_ = r.WriteText(stdout, false)
+	}
+	if r.HasErrors() {
+		return 1
+	}
+	return 0
 }
 
 func runCheck(args []string, packs []Pack, scanSecrets SecretScanner, stdout, stderr io.Writer) int {
@@ -92,7 +151,7 @@ func checkFiles(files []string, diff DiffContext, packs []Pack, secrets bool, sc
 			return err
 		}
 		if info.IsDir() {
-			return fmt.Errorf("%s is a directory (pass files, --changed, --branch <ref>, or run `plumb <pack> <dir>`)", path)
+			return fmt.Errorf("%s is a directory (pass files, --changed, --branch <ref>, or run `plumb audit <dir>` / `plumb <pack> <dir>`)", path)
 		}
 		existing = append(existing, path)
 	}
@@ -245,6 +304,7 @@ func runDoctor(args []string, packs []Pack, builtinTools []string, stdout, stder
 func printUsage(w io.Writer, packs []Pack) {
 	fmt.Fprintln(w, "Usage: plumb <command> [flags] [args...]")
 	fmt.Fprintln(w, "\nCommands:")
+	fmt.Fprintln(w, "  audit [dir]       Auto-detect and run all applicable packs across a directory")
 	fmt.Fprintln(w, "  check <files...>  Check explicit files, --branch <ref>, or --changed")
 	fmt.Fprintln(w, "  hook stop         Agent Stop-hook adapter (--harness codex|antigravity|claude)")
 	for _, p := range packs {

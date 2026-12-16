@@ -28,6 +28,27 @@ func (Pack) Name() string            { return "mise" }
 func (Pack) Summary() string         { return "Check committed mise*.toml configs" }
 func (Pack) Tools() []lint.ToolCheck { return nil }
 
+var _ lint.AuditPack = Pack{}
+
+func (Pack) AuditDir(dir string, r *diag.Reporter) (bool, error) {
+	files, err := committedMiseFiles(dir)
+	if err != nil || len(files) == 0 {
+		return false, err
+	}
+	seenDirs := map[string]bool{}
+	for _, f := range files {
+		if err := configRules.Validate(f, r); err != nil {
+			return true, err
+		}
+		d := filepath.Dir(f)
+		if !seenDirs[d] {
+			seenDirs[d] = true
+			checkLocalGitignore(d, r)
+		}
+	}
+	return true, nil
+}
+
 func (Pack) CheckFile(path string, r *diag.Reporter) error {
 	if !isCommittedMiseFile(filepath.Base(path)) {
 		return nil

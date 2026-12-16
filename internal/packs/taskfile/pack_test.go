@@ -344,3 +344,35 @@ func TestWorkspaceIncludesDiscoveryAndSkips(t *testing.T) {
 	}
 	assertCounts(t, r, map[string]int{}, map[string]int{})
 }
+
+func TestFastGateAdvisories(t *testing.T) {
+	pack := New()
+	for _, tc := range []struct {
+		name    string
+		yaml    string
+		wantAdv map[string]int
+	}{
+		{
+			"clean",
+			"version: '3'\ntasks:\n  check:fast:\n    desc: Fast semantic checks\n    cmds: [go vet ./..., ruff check .]\n",
+			map[string]int{},
+		},
+		{
+			"internal-and-formatters",
+			"version: '3'\ntasks:\n  check:fast:\n    internal: true\n    cmds: [biome ci, ruff format --check ., gofmt -l ., mise fmt --check, dprint check]\n",
+			map[string]int{"taskfile/fast-gate-internal": 1, "taskfile/fast-gate-formatter": 5},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "Taskfile.yml")
+			if err := os.WriteFile(p, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			r := diag.NewReporter()
+			if err := pack.CheckFile(p, r); err != nil {
+				t.Fatal(err)
+			}
+			assertCounts(t, r, map[string]int{}, tc.wantAdv)
+		})
+	}
+}

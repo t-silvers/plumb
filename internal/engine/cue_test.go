@@ -5,6 +5,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"cuelang.org/go/cue"
+	"cuelang.org/go/cue/cuecontext"
+
 	"github.com/t-silvers/plumb/internal/diag"
 	"github.com/t-silvers/plumb/internal/engine"
 )
@@ -118,4 +121,39 @@ tool!: {
 		}()
 		_ = validateCUE(t, engine.NewCUESchema("bad.cue", `x: string @plumb(rule="only-rule")`), "x.toml", "x = \"ok\"\n")
 	})
+}
+
+func TestJSONCDecodingAndPositions(t *testing.T) {
+	src := `{
+  // Line comment
+  "url": "https://example.com//keep/*literal*/\"q\",]",
+  /* Multi-line
+     block comment */
+  "vcs": {
+    "useIgnoreFile": true, // line 7, col 22
+  },
+}
+`
+	// Direct DecodeJSONC preserves quoted strings containing comment/comma tokens.
+	doc, err := engine.DecodeJSONC(cuecontext.New(), "biome.jsonc", []byte(src))
+	if err != nil {
+		t.Fatalf("DecodeJSONC: %v", err)
+	}
+	gotURL, err := doc.LookupPath(cue.ParsePath("url")).String()
+	if err != nil || gotURL != `https://example.com//keep/*literal*/"q",]` {
+		t.Fatalf("string literal mangled: got %q err=%v", gotURL, err)
+	}
+
+	// Schema validation on .jsonc preserves exact 1-based line and column.
+	schema := engine.NewCUESchema("jsonc.cue", `
+vcs?: {
+	useIgnoreFile?: false @plumb(rule="test/no-vcs-ignore", hint="Set vcs.useIgnoreFile to false.")
+	...
+}
+...
+`)
+	diags := validateCUE(t, schema, "biome.jsonc", src).Diagnostics()
+	if len(diags) != 1 || diags[0].RuleID != "test/no-vcs-ignore" || diags[0].Line != 7 || diags[0].Col != 22 {
+		t.Fatalf("expected 1 diagnostic at 7:22, got %+v", diags)
+	}
 }

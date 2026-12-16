@@ -82,3 +82,10 @@ type DiffContext struct {
 type DiffPack interface {
 	CheckFilesWithDiff(paths []string, diff DiffContext, r *diag.Reporter) error
 }
+
+// AuditPack is an optional interface for packs participating in repo-wide `plumb audit`.
+// Implementations skip inapplicable directories silently (ran=false, err=nil), never emit
+// absent-framework errors, and never perform secret scanning (centralized by `plumb audit`).
+type AuditPack interface {
+	AuditDir(dir string, r *diag.Reporter) (ran bool, err error)
+}

@@ -30,6 +30,24 @@ func (Pack) Summary() string {
 }
 func (Pack) Tools() []lint.ToolCheck { return nil }
 
+var _ lint.AuditPack = Pack{}
+
+func (Pack) AuditDir(dir string, r *diag.Reporter) (bool, error) {
+	projects, profiles, err := discoverDBT(dir)
+	if err != nil || (len(projects) == 0 && len(profiles) == 0) {
+		return false, err
+	}
+	for _, prof := range profiles {
+		if err := profilesRules.Validate(prof, r); err != nil {
+			return true, err
+		}
+	}
+	for _, projDir := range projects {
+		checkArtifactsGitignore(projDir, r)
+	}
+	return true, nil
+}
+
 func (Pack) CheckFile(path string, r *diag.Reporter) error {
 	if filepath.Base(path) != "profiles.yml" {
 		return nil

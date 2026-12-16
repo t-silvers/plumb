@@ -27,15 +27,11 @@ var taskfileCUE string
 //go:embed cue/taskfile_notebooks.cue
 var taskfileNotebooksCUE string
 
-//go:embed cue/biome.cue
-var biomeCUE string
-
 var (
 	astRules               = engine.JoinEmbeddedYAML(astRulesFS, "ast")
 	miseRules              = engine.NewCUESchema("report-mise.cue", miseCUE)
 	taskfileRules          = engine.NewCUESchema("report-taskfile.cue", taskfileCUE)
 	taskfileNotebooksRules = engine.NewCUESchema("report-taskfile-notebooks.cue", taskfileNotebooksCUE)
-	biomeRules             = engine.NewCUESchema("report-biome.cue", biomeCUE)
 )
 
 type Pack struct{}
@@ -44,7 +40,7 @@ func New() Pack { return Pack{} }
 
 func (Pack) Name() string { return "report" }
 func (Pack) Summary() string {
-	return "Check Quarto/TinyTeX report toolchains, Taskfile/Biome wiring, Marimo notebooks, and freeze-locks"
+	return "Check Quarto/TinyTeX report toolchains, Taskfile wiring, Marimo notebooks, and freeze-locks"
 }
 
 func (Pack) Tools() []lint.ToolCheck {
@@ -53,7 +49,24 @@ func (Pack) Tools() []lint.ToolCheck {
 	}
 }
 
-var _ lint.BatchPack = Pack{}
+var (
+	_ lint.BatchPack = Pack{}
+	_ lint.AuditPack = Pack{}
+)
+
+func (Pack) AuditDir(dir string, r *diag.Reporter) (bool, error) {
+	absTarget, err := filepath.Abs(dir)
+	if err != nil {
+		return false, err
+	}
+	if !isReportDir(absTarget) {
+		return false, nil
+	}
+	if err := auditReportDir(dir, absTarget, r, true); err != nil {
+		return true, err
+	}
+	return true, nil
+}
 
 func (Pack) CheckFile(path string, r *diag.Reporter) error {
 	return (Pack{}).CheckFiles([]string{path}, r)
@@ -81,10 +94,6 @@ func (Pack) CheckFiles(paths []string, r *diag.Reporter) error {
 			}
 		case dir == root && base == "Taskfile.yml":
 			if err := validateTaskfile(root, path, r); err != nil {
-				return err
-			}
-		case dir == root && base == "biome.json":
-			if err := biomeRules.Validate(path, r); err != nil {
 				return err
 			}
 		case filepath.Ext(abs) == ".py":
@@ -147,6 +156,19 @@ func (Pack) Run(args []string, r *diag.Reporter, errOut io.Writer) error {
 		return nil
 	}
 
+	if err := auditReportDir(target, absTarget, r, false); err != nil {
+		return err
+	}
+
+	if !*noSecrets {
+		if err := engine.ScanSecrets(target, r); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func auditReportDir(target, absTarget string, r *diag.Reporter, skipASTWithoutPy bool) error {
 	if dirExists(filepath.Join(absTarget, "paper")) {
 		misePath := filepath.Join(absTarget, "mise.toml")
 		if fileExists(misePath) {
@@ -179,13 +201,6 @@ func (Pack) Run(args []string, r *diag.Reporter, errOut io.Writer) error {
 		})
 	}
 
-	biomePath := filepath.Join(absTarget, "biome.json")
-	if fileExists(biomePath) {
-		if err := biomeRules.Validate(biomePath, r); err != nil {
-			return err
-		}
-	}
-
 	rootVignette := filepath.Join(absTarget, "vignette.py")
 	if fileExists(rootVignette) {
 		if err := checkMarimoImports(rootVignette, r); err != nil {
@@ -215,16 +230,33 @@ func (Pack) Run(args []string, r *diag.Reporter, errOut io.Writer) error {
 		}
 	}
 
-	if err := engine.RunASTGrep(astRules, r, target); err != nil {
-		return err
-	}
-
-	if !*noSecrets {
-		if err := engine.ScanSecrets(target, r); err != nil {
+	if !skipASTWithoutPy || hasAnyPy(absTarget) {
+		if err := engine.RunASTGrep(astRules, r, target); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func hasAnyPy(root string) bool {
+	found := false
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if p != root && (strings.HasPrefix(d.Name(), ".") || engine.IsSkippedDir(d.Name())) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if filepath.Ext(d.Name()) == ".py" {
+			found = true
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return found
 }
 
 func validateTaskfile(root, taskfilePath string, r *diag.Reporter) error {

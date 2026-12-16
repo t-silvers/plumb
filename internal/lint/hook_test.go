@@ -3,11 +3,13 @@ package lint_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/t-silvers/plumb/internal/engine"
 	"github.com/t-silvers/plumb/internal/lint"
@@ -250,4 +252,115 @@ func TestHookStopPyprojectDiffScoping(t *testing.T) {
 	if resp, reason = stop(unborn); resp["decision"] != "block" || !strings.Contains(reason, "python/ruff-config-required") {
 		t.Fatalf("unborn HEAD pyproject.toml should block: resp=%v", resp)
 	}
+}
+
+func installFakeTask(t *testing.T, scriptBody string) string {
+	t.Helper()
+	binDir := t.TempDir()
+	logFile := filepath.Join(t.TempDir(), "task.log")
+	script := fmt.Sprintf("#!/bin/sh\necho \"$@\" >> %q\n%s\n", logFile, scriptBody)
+	if err := os.WriteFile(filepath.Join(binDir, "task"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return logFile
+}
+
+// TestHookStopFastGate covers the real subprocess/OS boundaries of check:fast
+// (pure YAML discovery and ANSI/size capping are unit-tested in fastgate_test.go).
+func TestHookStopFastGate(t *testing.T) {
+	packs := []lint.Pack{mise.New()}
+	const fastTaskfile = "version: '3'\ntasks:\n  check:fast:\n    desc: Fast checks\n    cmds:\n      - echo ok\n"
+
+	t.Run("standalone-and-combined-with-deduped-plumb-and-env", func(t *testing.T) {
+		repo := initHookRepo(t)
+		writeHookFile(t, filepath.Join(repo, "Taskfile.yml"), fastTaskfile)
+		logFile := installFakeTask(t, `printf 'SKIP=%s NOCOLOR=%s\n' "$PLUMB_SKIP_STOP_HOOK" "$NO_COLOR"; exit 1`)
+
+		// Fast gate failing alone blocks without a "plumb found issues" section.
+		code, resp, errStr := runStopHook(t, packs, "codex", `{"cwd":"`+repo+`"}`)
+		reason, _ := resp["reason"].(string)
+		if code != 0 || resp["decision"] != "block" || errStr != "" || strings.Contains(reason, "plumb found issues") || !strings.Contains(reason, "SKIP=1 NOCOLOR=1") {
+			t.Fatalf("standalone fast gate mismatch: code=%d resp=%v err=%q", code, resp, errStr)
+		}
+
+		// Co-occurring plumb errors (two identical mise/portable-path hits) combine with fast gate
+		// in one response and verify Stop-hook hint deduplication end-to-end.
+		writeHookFile(t, filepath.Join(repo, "mise.toml"), "[env]\nA = \"/Users/alice/a\"\nB = \"/Users/alice/b\"\n")
+		code, resp, errStr = runStopHook(t, packs, "antigravity", `{"cwd":"`+repo+`"}`)
+		if code != 0 || resp["decision"] != "continue" || errStr != "" {
+			t.Fatalf("expected continue combining plumb + check:fast, got code=%d resp=%v err=%q", code, resp, errStr)
+		}
+		reason, _ = resp["reason"].(string)
+		for _, want := range []string{"[mise/portable-path]", "fast gate 'task check:fast' failed", "SKIP=1 NOCOLOR=1"} {
+			if !strings.Contains(reason, want) {
+				t.Errorf("missing %q in:\n%s", want, reason)
+			}
+		}
+		if c := strings.Count(reason, "Use {{ config_root }} or relative paths"); c != 1 {
+			t.Errorf("expected deduplicated hint once in stop-hook prompt, got %d:\n%s", c, reason)
+		}
+		if logged, err := os.ReadFile(logFile); err != nil || !strings.Contains(string(logged), "-t ") || !strings.Contains(string(logged), "-d ") || !strings.Contains(string(logged), "check:fast") {
+			t.Fatalf("unexpected task invocation log=%q err=%v", string(logged), err)
+		}
+	})
+
+	t.Run("no-subprocess-when-absent-skipped-or-internal", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, tf, skipEnv, wantWarn string
+		}{
+			{"absent", "version: '3'\ntasks:\n  lint: echo ok\n", "", ""},
+			{"skip-env", fastTaskfile, "1", ""},
+			{"internal", "version: '3'\ntasks:\n  check:fast:\n    internal: true\n    cmds: [exit 1]\n", "", "internal: true"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				repo := initHookRepo(t)
+				writeHookFile(t, filepath.Join(repo, "Taskfile.yml"), tc.tf)
+				logFile := installFakeTask(t, "exit 1")
+				if tc.skipEnv != "" {
+					t.Setenv("PLUMB_SKIP_FAST_GATE", tc.skipEnv)
+				}
+				code, resp, errStr := runStopHook(t, packs, "codex", `{"cwd":"`+repo+`"}`)
+				if code != 0 || len(resp) != 0 || (tc.wantWarn != "" && !strings.Contains(errStr, tc.wantWarn)) {
+					t.Fatalf("got code=%d resp=%v err=%q", code, resp, errStr)
+				}
+				if _, err := os.Stat(logFile); !os.IsNotExist(err) {
+					t.Fatalf("task must not be spawned for %s", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("timeout-kills-grandchild-pgroup-and-fails-open", func(t *testing.T) {
+		repo := initHookRepo(t)
+		writeHookFile(t, filepath.Join(repo, "Taskfile.yml"), fastTaskfile)
+		installFakeTask(t, "sleep 30 &\nwait")
+		t.Setenv("PLUMB_FAST_GATE_TIMEOUT", "150ms")
+
+		start := time.Now()
+		code, resp, errStr := runStopHook(t, packs, "codex", `{"cwd":"`+repo+`"}`)
+		if code != 0 || len(resp) != 0 || !strings.Contains(errStr, "timed out") || time.Since(start) > 3*time.Second {
+			t.Fatalf("timeout cleanup failed: elapsed=%s code=%d resp=%v err=%q", time.Since(start), code, resp, errStr)
+		}
+	})
+
+	t.Run("missing-task-warns-and-keeps-plumb-errors", func(t *testing.T) {
+		repo := initHookRepo(t)
+		writeHookFile(t, filepath.Join(repo, "Taskfile.yml"), fastTaskfile)
+		writeHookFile(t, filepath.Join(repo, "mise.toml"), "[env]\nBAD = \"/Users/alice/bad\"\n")
+		gitBin, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		gitOnlyDir := t.TempDir()
+		if err := os.Symlink(gitBin, filepath.Join(gitOnlyDir, "git")); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", gitOnlyDir)
+
+		code, resp, errStr := runStopHook(t, packs, "codex", `{"cwd":"`+repo+`"}`)
+		if code != 0 || resp["decision"] != "block" || !strings.Contains(errStr, "not found on PATH") {
+			t.Fatalf("missing task should fail open with warning and keep plumb errors: code=%d resp=%v err=%q", code, resp, errStr)
+		}
+	})
 }

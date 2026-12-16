@@ -45,7 +45,57 @@ func (Pack) Tools() []lint.ToolCheck {
 	}
 }
 
-var _ lint.DiffPack = Pack{}
+var (
+	_ lint.DiffPack  = Pack{}
+	_ lint.AuditPack = Pack{}
+)
+
+func (Pack) AuditDir(dir string, r *diag.Reporter) (bool, error) {
+	configs := 0
+	hasPy := false
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if p != dir && (engine.IsSkippedDir(name) || name == "openspec" || (strings.HasPrefix(name, ".") && name != ".habit-hooks")) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		switch {
+		case d.Name() == "pyproject.toml":
+			configs++
+			abs, err := filepath.Abs(p)
+			if err != nil {
+				return err
+			}
+			return checkPyprojectWithDiff(p, abs, lint.DiffContext{}, r)
+		case d.Name() == "config.toml" && filepath.Base(filepath.Dir(p)) == ".habit-hooks":
+			configs++
+			return habitHooksRules.Validate(p, r)
+		case d.Name() == ".jscpd.json":
+			configs++
+			return jscpdRules.Validate(p, r)
+		case filepath.Ext(d.Name()) == ".py":
+			hasPy = true
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	if configs == 0 && !hasPy {
+		return false, nil
+	}
+	if hasPy {
+		if err := engine.RunASTGrep(astRules, r, dir); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
+}
 
 func (Pack) CheckFile(path string, r *diag.Reporter) error {
 	return (Pack{}).CheckFilesWithDiff([]string{path}, lint.DiffContext{}, r)

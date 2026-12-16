@@ -54,7 +54,72 @@ func (Pack) Tools() []lint.ToolCheck {
 	}
 }
 
-var _ lint.BatchPack = Pack{}
+var (
+	_ lint.BatchPack = Pack{}
+	_ lint.AuditPack = Pack{}
+)
+
+// AuditDir runs dlt checks when a directory contains .dlt/config.toml or Python files importing dlt.
+// It skips silently when neither marker is present, never invokes ast-grep without Python files,
+// and leaves secret scanning to `plumb audit`.
+func (Pack) AuditDir(dir string, r *diag.Reporter) (bool, error) {
+	absTarget, err := filepath.Abs(dir)
+	if err != nil {
+		return false, err
+	}
+	rootBound := engine.GitRepoRoot(absTarget)
+	configs := 0
+	hasPipelines := false
+	hasPy := false
+	var dltPyFiles []string
+
+	err = filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if p != dir && (engine.IsSkippedDir(name) || (strings.HasPrefix(name, ".") && name != ".dlt")) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Name() == "config.toml" && filepath.Base(filepath.Dir(p)) == ".dlt" {
+			configs++
+			if err := configRules.Validate(p, r); err != nil {
+				return err
+			}
+			hasPipelines = hasPipelines || len(declaredPipelines(p)) > 0
+			checkMiseDevRefresh(p, rootBound, r)
+			return nil
+		}
+		if filepath.Ext(d.Name()) == ".py" {
+			hasPy = true
+			if importsDLT(p) {
+				dltPyFiles = append(dltPyFiles, p)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	if configs == 0 && len(dltPyFiles) == 0 {
+		return false, nil
+	}
+	if configs > 0 {
+		if hasPy {
+			if err := engine.RunASTGrep(rulesFor(hasPipelines), r, dir); err != nil {
+				return true, err
+			}
+		}
+		return true, nil
+	}
+	if err := engine.RunASTGrep(embeddedASTRules, r, dltPyFiles...); err != nil {
+		return true, err
+	}
+	return true, nil
+}
 
 // CheckFile checks a single edited file during `plumb check` or hook runs.
 func (Pack) CheckFile(path string, r *diag.Reporter) error {

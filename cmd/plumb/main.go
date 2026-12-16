@@ -7,6 +7,7 @@ import (
 
 	"github.com/t-silvers/plumb/internal/engine"
 	"github.com/t-silvers/plumb/internal/lint"
+	"github.com/t-silvers/plumb/internal/packs/biome"
 	"github.com/t-silvers/plumb/internal/packs/dbt"
 	"github.com/t-silvers/plumb/internal/packs/dlt"
 	"github.com/t-silvers/plumb/internal/packs/mise"
@@ -34,6 +35,7 @@ func main() {
 		return
 	}
 	packs := []lint.Pack{
+		biome.New(),
 		dbt.New(),
 		dlt.New(),
 		mise.New(),

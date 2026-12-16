@@ -29,8 +29,9 @@ var (
 		"requires", "preconditions", "if", "sources", "generates", "use_gitignore",
 		"status", "deps", "cmd", "cmds",
 	)
-	taskNameRE    = regexp.MustCompile(`^[a-z0-9:*-]+$`)
-	sexagesimalRE = regexp.MustCompile(`^[+-]?[0-9]+(:[0-9]+)+$`)
+	taskNameRE          = regexp.MustCompile(`^[a-z0-9:*-]+$`)
+	sexagesimalRE       = regexp.MustCompile(`^[+-]?[0-9]+(:[0-9]+)+$`)
+	fastGateFormatterRE = regexp.MustCompile(`(?i)\b(?:biome\s+(?:format|ci)|ruff\s+format|gofmt|gofumpt|mise\s+fmt|dprint\s+(?:fmt|check))\b`)
 )
 
 const leadingYAMLIndicators = `{}[]*&!#%@` + "`" + `"'|>-?:,`
@@ -228,6 +229,9 @@ func (a *analyzer) checkTasks(tasksNode *yaml.Node) {
 			for _, item := range seqItems(taskVal) {
 				a.checkCmdEntry(item, taskName, isWildcard)
 			}
+			if taskName == "check:fast" {
+				a.checkFastGateTask(taskKey, taskVal)
+			}
 			if !isWildcard {
 				a.checkNonWildcardMatchRefs(taskVal, taskName)
 			}
@@ -236,6 +240,9 @@ func (a *analyzer) checkTasks(tasksNode *yaml.Node) {
 
 		a.checkFieldOrder(taskVal, taskFieldOrder, "task", taskName)
 		a.checkTaskPublicDesc(taskKey, taskVal)
+		if taskName == "check:fast" {
+			a.checkFastGateTask(taskKey, taskVal)
+		}
 		a.checkSetPipefail(mapVal(taskVal, "set"), "task", taskName, nil)
 		a.checkVarsBlock(mapVal(taskVal, "vars"), isWildcard)
 		a.checkRequiresVars(mapVal(taskVal, "requires"), isWildcard)
@@ -658,5 +665,45 @@ func (a *analyzer) checkTaskPublicDesc(taskKey, taskVal *yaml.Node) {
 		a.emitAdv(desc, -1, "taskfile/public-metadata",
 			fmt.Sprintf(`public task %q "desc" should not end with a trailing period`, taskKey.Value),
 			`Remove the trailing period from "desc:" to match Taskfile metadata conventions.`)
+	}
+}
+
+// --- Rule 12: taskfile/fast-gate-internal & taskfile/fast-gate-formatter ---
+
+func (a *analyzer) checkFastGateTask(taskKey, taskVal *yaml.Node) {
+	if taskVal == nil {
+		return
+	}
+	if taskVal.Kind == yaml.MappingNode {
+		if iv := mapVal(taskVal, "internal"); iv != nil && iv.Kind == yaml.ScalarNode && strings.EqualFold(iv.Value, "true") {
+			a.emitAdv(iv, -1, "taskfile/fast-gate-internal",
+				`task "check:fast" is marked "internal: true" and cannot be invoked via 'task check:fast'`,
+				`Remove "internal: true" from "check:fast" and add a concise "desc:" so both humans and 'plumb hook stop' can run it.`)
+		}
+		a.checkFastGateCmdItems(seqItems(mapVal(taskVal, "cmd")))
+		a.checkFastGateCmdItems(seqItems(mapVal(taskVal, "cmds")))
+		return
+	}
+	a.checkFastGateCmdItems(seqItems(taskVal))
+}
+
+func (a *analyzer) checkFastGateCmdItems(items []*yaml.Node) {
+	for _, item := range items {
+		item = derefAlias(item)
+		if item == nil {
+			continue
+		}
+		cmdNode := item
+		if item.Kind == yaml.MappingNode {
+			cmdNode = mapVal(item, "cmd")
+		}
+		if cmdNode == nil || cmdNode.Kind != yaml.ScalarNode {
+			continue
+		}
+		if match := fastGateFormatterRE.FindString(cmdNode.Value); match != "" {
+			a.emitAdv(cmdNode, -1, "taskfile/fast-gate-formatter",
+				fmt.Sprintf(`task "check:fast" invokes mechanical formatter command %q`, match),
+				`Keep mechanical formatters out of "check:fast" (run them via "task format" or edit hooks) so fast gates report semantic lint/type issues only.`)
+		}
 	}
 }

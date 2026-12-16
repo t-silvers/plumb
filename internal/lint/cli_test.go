@@ -13,10 +13,14 @@ import (
 	"github.com/t-silvers/plumb/internal/diag"
 	"github.com/t-silvers/plumb/internal/engine"
 	"github.com/t-silvers/plumb/internal/lint"
+	"github.com/t-silvers/plumb/internal/packs/biome"
+	"github.com/t-silvers/plumb/internal/packs/dbt"
 	"github.com/t-silvers/plumb/internal/packs/dlt"
 	"github.com/t-silvers/plumb/internal/packs/mise"
+	"github.com/t-silvers/plumb/internal/packs/openspec"
 	"github.com/t-silvers/plumb/internal/packs/python"
 	"github.com/t-silvers/plumb/internal/packs/report"
+	"github.com/t-silvers/plumb/internal/packs/taskfile"
 )
 
 func TestCLICheckHookAndDoctor(t *testing.T) {
@@ -44,8 +48,8 @@ func TestCLICheckHookAndDoctor(t *testing.T) {
 	// Explicit directory arg fails closed (exit 2), never silently skips.
 	errBuf.Reset()
 	code = lint.Run([]string{"check", tmp}, packs, inProcess, engine.ScanSecrets, nil, &out, &errBuf)
-	if code != 2 || !strings.Contains(errBuf.String(), "is a directory") {
-		t.Fatalf("expected exit 2 on directory arg, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	if code != 2 || !strings.Contains(errBuf.String(), "is a directory") || !strings.Contains(errBuf.String(), "plumb audit") {
+		t.Fatalf("expected exit 2 on directory arg mentioning plumb audit, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
 
 	// --secrets catches leak in-process via Betterleaks with rule ID and remediation hint.
@@ -463,5 +467,81 @@ func TestCLIPyprojectDiffScoping(t *testing.T) {
 	git("commit", "-q", "-m", "edit ruff")
 	if code, out := run("check", "--branch", "main"); code != 1 || !strings.Contains(out, "error [python/ruff-no-bare-select]") {
 		t.Fatalf("check --branch main after ruff edit: code=%d out=%q", code, out)
+	}
+}
+
+func TestCLIAuditAutoDetectionAndSinglePassSecrets(t *testing.T) {
+	allPacks := []lint.Pack{
+		biome.New(), dbt.New(), dlt.New(), mise.New(),
+		openspec.New(), python.New(), report.New(), taskfile.New(),
+	}
+	run := func(args ...string) (int, string, string) {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		return lint.Run(args, allPacks, []string{"cue", "betterleaks"}, engine.ScanSecrets, nil, &out, &errBuf), out.String(), errBuf.String()
+	}
+
+	// 1. Clean non-Python polyglot repo skips absent frameworks and never requires ast-grep.
+	poly := t.TempDir()
+	writeHookFile(t, filepath.Join(poly, "mise.toml"), "[vars]\ndata_dir = \"{{ config_root }}/data\"\n")
+	writeHookFile(t, filepath.Join(poly, "Taskfile.yml"), "version: '3'\ntasks:\n  lint:\n    desc: Run checks\n    cmds: [echo ok]\n")
+	writeHookFile(t, filepath.Join(poly, "biome.json"), `{"files":{"includes":["Taskfile.yml","biome.json"]}}`)
+
+	t.Run("non-python-without-ast-grep", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		if code, out, errStr := run("audit", poly); code != 0 || out != "" || errStr != "" {
+			t.Fatalf("clean audit failed: code=%d out=%q err=%q", code, out, errStr)
+		}
+		if code, out, errStr := run("audit", "--json", poly); code != 0 || strings.TrimSpace(out) != "[]" || errStr != "" {
+			t.Fatalf("clean audit --json failed: code=%d out=%q err=%q", code, out, errStr)
+		}
+	})
+
+	// 2. Applicable pack error exits 1; file arg / bad flag exit 2; --help exits 0.
+	writeHookFile(t, filepath.Join(poly, "mise.toml"), "[env]\nDATA = \"/Users/alice/bad\"\n")
+	if code, out, errStr := run("audit", poly); code != 1 || !strings.Contains(out, "mise/portable-path") || errStr != "" {
+		t.Fatalf("expected mise/portable-path exit 1, got code=%d out=%q err=%q", code, out, errStr)
+	}
+	if code, _, _ := run("audit", "--help"); code != 0 {
+		t.Fatalf("audit --help expected exit 0, got %d", code)
+	}
+	if code, _, _ := run("audit", filepath.Join(poly, "mise.toml")); code != 2 {
+		t.Fatalf("audit on file expected exit 2, got %d", code)
+	}
+
+	// 3. Multi-pack repo (python + dlt + report + biome): 1 secret emitted ONCE, 1 biome error with zero report/biome-* duplication.
+	multi := t.TempDir()
+	writeHookFile(t, filepath.Join(multi, "pyproject.toml"), "[project]\nname = \"demo\"\n\n[tool.ruff.lint]\nextend-select = [\"E402\", \"B905\", \"PERF401\"]\n")
+	writeHookFile(t, filepath.Join(multi, ".dlt", "config.toml"), "[runtime]\ndlthub_telemetry = false\n[load]\ndelete_completed_jobs = true\n")
+	writeHookFile(t, filepath.Join(multi, "paper", "manuscript.qmd"), "# Draft\n")
+	writeHookFile(t, filepath.Join(multi, "mise.toml"), "[tools]\n\"github:quarto-dev/quarto-cli\" = \"1.0.0\"\ntinytex = \"1.0.0\"\n")
+	writeHookFile(t, filepath.Join(multi, "Taskfile.yml"), "version: '3'\ntasks:\n  render:\n    desc: Render manuscript\n    cmds: [quarto render paper/manuscript.qmd]\n")
+	writeHookFile(t, filepath.Join(multi, "biome.json"), `{}`)
+	writeHookFile(t, filepath.Join(multi, "notes.txt"), "GITHUB_TOKEN="+"ghp_"+"aB3dE5fG7hI9jK1mN3pQ5rS7tU9vW1xY3zA5"+"\n")
+
+	code, out, errStr := run("audit", "--json", multi)
+	if code != 1 || errStr != "" {
+		t.Fatalf("expected exit 1, got code=%d out=%q err=%q", code, out, errStr)
+	}
+	var diags []diag.Diagnostic
+	if err := json.Unmarshal([]byte(out), &diags); err != nil {
+		t.Fatalf("invalid JSON %q: %v", out, err)
+	}
+	counts := map[string]int{}
+	for _, d := range diags {
+		if strings.HasPrefix(d.RuleID, "secrets/") {
+			counts["secrets"]++
+		} else if strings.HasPrefix(d.RuleID, "report/biome-") {
+			counts["report/biome"]++
+		} else {
+			counts[d.RuleID]++
+		}
+	}
+	if counts["secrets"] != 1 || counts["biome/includes-required"] != 1 || counts["report/biome"] != 0 {
+		t.Fatalf("unexpected counts %v in %+v", counts, diags)
+	}
+
+	if code, out, errStr = run("audit", "--no-secrets", "--json", multi); code != 1 || errStr != "" || strings.Contains(out, "secrets/") {
+		t.Fatalf("--no-secrets should omit secrets while keeping biome error: code=%d err=%q out=%s", code, errStr, out)
 	}
 }

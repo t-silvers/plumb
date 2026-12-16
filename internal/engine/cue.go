@@ -57,6 +57,108 @@ func DecodeTOML(ctx *cue.Context, name string, data []byte) (cue.Value, error) {
 	return v, v.Err()
 }
 
+// DecodeJSONC decodes JSON or JSONC (line comments, block comments, trailing commas)
+// into a CUE value in ctx while preserving exact 1-based line and column positions.
+func DecodeJSONC(ctx *cue.Context, name string, data []byte) (cue.Value, error) {
+	expr, err := cuejson.Extract(name, stripJSONC(data))
+	if err != nil {
+		return cue.Value{}, err
+	}
+	v := ctx.BuildExpr(expr)
+	return v, v.Err()
+}
+
+// stripJSONC replaces // line comments, /* ... */ block comments, and trailing commas
+// outside JSON strings with ASCII spaces while preserving newlines verbatim so token
+// line and column positions match the original source.
+func stripJSONC(src []byte) []byte {
+	out := make([]byte, len(src))
+	inString := false
+	escaped := false
+
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if inString {
+			out[i] = c
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		if c == '"' {
+			inString = true
+			out[i] = c
+			continue
+		}
+		if c == '/' && i+1 < len(src) && src[i+1] == '/' {
+			out[i] = ' '
+			out[i+1] = ' '
+			for i += 2; i < len(src); i++ {
+				if src[i] == '\n' || src[i] == '\r' {
+					out[i] = src[i]
+					break
+				}
+				out[i] = ' '
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(src) && src[i+1] == '*' {
+			out[i] = ' '
+			out[i+1] = ' '
+			for i += 2; i < len(src); i++ {
+				if src[i] == '*' && i+1 < len(src) && src[i+1] == '/' {
+					out[i] = ' '
+					out[i+1] = ' '
+					i++
+					break
+				}
+				if src[i] == '\n' || src[i] == '\r' {
+					out[i] = src[i]
+				} else {
+					out[i] = ' '
+				}
+			}
+			continue
+		}
+		out[i] = c
+	}
+
+	// Second pass: replace trailing commas before '}' or ']' outside strings.
+	inString = false
+	escaped = false
+	for i := 0; i < len(out); i++ {
+		c := out[i]
+		if inString {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		if c == '"' {
+			inString = true
+			continue
+		}
+		if c == ',' {
+			j := i + 1
+			for j < len(out) && (out[j] == ' ' || out[j] == '\t' || out[j] == '\r' || out[j] == '\n') {
+				j++
+			}
+			if j < len(out) && (out[j] == '}' || out[j] == ']') {
+				out[i] = ' '
+			}
+		}
+	}
+	return out
+}
+
 func (s *CUESchema) compile() {
 	file, err := cueparser.ParseFile(s.name, s.src, cueparser.ParseComments)
 	if err != nil {
@@ -181,6 +283,8 @@ func (s *CUESchema) decodeTarget(targetPath string, data []byte) (cue.Value, err
 			return cue.Value{}, err
 		}
 		return s.ctx.BuildExpr(expr), nil
+	case ".jsonc":
+		return DecodeJSONC(s.ctx, targetPath, data)
 	case ".yaml", ".yml":
 		file, err := cueyaml.Extract(targetPath, data)
 		if err != nil {

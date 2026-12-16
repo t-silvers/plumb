@@ -146,3 +146,35 @@ func TestReporterWriteJSON(t *testing.T) {
 		t.Fatalf("unexpected JSON fields on second diagnostic: %+v", raw[1])
 	}
 }
+
+func TestWriteTextWithOptionsDedupHints(t *testing.T) {
+	r := diag.NewReporter()
+	for _, d := range []diag.Diagnostic{
+		{Path: "mise.toml", Line: 2, RuleID: "mise/portable-path", Message: "A", Hint: "Use {{ config_root }}."},
+		{Path: "mise.toml", Line: 3, RuleID: "mise/portable-path", Message: "B", Hint: "  Use {{ config_root }}.  "},
+		{Path: "ops.yml", Line: 1, RuleID: "taskfile/leak", Message: "dotenv", Hint: "Move dotenv to root."},
+		{Path: "ops.yml", Line: 4, RuleID: "taskfile/leak", Message: "env", Hint: "Move env onto tasks."},
+	} {
+		r.Emit(d)
+	}
+
+	var buf bytes.Buffer
+	if err := r.WriteTextWithOptions(&buf, diag.TextOptions{ErrorsOnly: true, DedupHints: true}); err != nil {
+		t.Fatal(err)
+	}
+	got := buf.String()
+	for _, want := range []string{"mise.toml:2:", "mise.toml:3:", "ops.yml:1:", "ops.yml:4:", "Move dotenv to root.", "Move env onto tasks."} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+	if c := strings.Count(got, "Use {{ config_root }}."); c != 1 {
+		t.Errorf("expected identical (rule_id, hint) emitted once, got %d:\n%s", c, got)
+	}
+	// Stored diagnostics remain unmutated for JSON / downstream consumers.
+	for i, d := range r.Diagnostics() {
+		if strings.TrimSpace(d.Hint) == "" {
+			t.Errorf("diagnostic %d hint mutated in Reporter: %+v", i, d)
+		}
+	}
+}

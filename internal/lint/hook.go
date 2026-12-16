@@ -98,22 +98,27 @@ func runHook(args []string, packs []Pack, scanSecrets SecretScanner, stdin io.Re
 	r := diag.NewReporter()
 	if err := checkFiles(files, diff, packs, true, scanSecrets, r); err != nil {
 		fmt.Fprintf(stderr, "warning: plumb hook skipped (%v)\n", err)
-		fmt.Fprintln(stdout, "{}")
-		return 0
 	}
-	if !r.HasErrors() {
+	fg := runFastGate(diff.RepoRoot, stderr)
+	if !r.HasErrors() && !fg.failed {
 		fmt.Fprintln(stdout, "{}")
 		return 0
 	}
 
 	// Strictly emit only SeverityError diagnostics into the stop-hook prompt;
 	// advisory findings must never block or leak into blocking reasons.
-	var findings bytes.Buffer
-	_ = r.WriteText(&findings, true)
-	reason := "plumb found issues in modified files — fix before finishing:\n" + strings.TrimSpace(findings.String())
+	var sections []string
+	if r.HasErrors() {
+		var findings bytes.Buffer
+		_ = r.WriteTextWithOptions(&findings, diag.TextOptions{ErrorsOnly: true, DedupHints: true})
+		sections = append(sections, "plumb found issues in modified files — fix before finishing:\n"+strings.TrimSpace(findings.String()))
+	}
+	if fg.failed {
+		sections = append(sections, "fast gate 'task check:fast' failed — fix before finishing:\n"+fg.output)
+	}
 	_ = json.NewEncoder(stdout).Encode(stopHookDecision{
 		Decision: blockDecision,
-		Reason:   reason,
+		Reason:   strings.Join(sections, "\n\n"),
 	})
 	return 0
 }

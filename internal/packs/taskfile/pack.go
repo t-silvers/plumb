@@ -26,7 +26,24 @@ func (Pack) Summary() string {
 	return "Check Go Task Taskfiles for semantic traps, included-file leakage, and style"
 }
 
-var _ lint.BatchPack = Pack{}
+var (
+	_ lint.BatchPack = Pack{}
+	_ lint.AuditPack = Pack{}
+)
+
+func (Pack) AuditDir(dir string, r *diag.Reporter) (bool, error) {
+	var resolver includeResolver
+	files, err := findTaskfiles(dir, &resolver)
+	if err != nil || len(files) == 0 {
+		return false, err
+	}
+	for _, f := range files {
+		if err := checkTaskfile(f.display, f.abs, f.isIncluded, r); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
+}
 
 func (Pack) CheckFile(path string, r *diag.Reporter) error {
 	return (Pack{}).CheckFiles([]string{path}, r)
