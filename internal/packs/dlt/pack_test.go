@@ -1,6 +1,7 @@
 package dlt_test
 
 import (
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -8,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/t-silvers/plumb/internal/diag"
+	"github.com/t-silvers/plumb/internal/lint"
 	"github.com/t-silvers/plumb/internal/packs/dlt"
 )
 
@@ -63,9 +65,9 @@ dev_mode = true
 `)
 	py := writeFile(t, filepath.Join(comp, "pipeline.py"), "import dlt\ndlt.pipeline('x', dev_mode=True)\n")
 
-	pack := dlt.New()
+	pack := dlt.Pack
 	r := diag.NewReporter()
-	err := pack.CheckFile(cfg, r)
+	err := pack.CheckFiles([]string{cfg}, lint.DiffContext{}, r)
 	if err != nil || !r.HasErrors() {
 		t.Fatalf("expected config findings, hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
@@ -88,7 +90,7 @@ dev_mode = true
 	}
 
 	r = diag.NewReporter()
-	err = pack.CheckFile(py, r)
+	err = pack.CheckFiles([]string{py}, lint.DiffContext{}, r)
 	if err != nil || !r.HasErrors() || !hasRule(r, "dlt-hardcoded-dev-mode") {
 		t.Fatalf("expected ast-grep finding, hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
@@ -96,7 +98,7 @@ dev_mode = true
 
 	// Monorepo root discovers extract_load/.dlt/config.toml
 	r = diag.NewReporter()
-	err = pack.Run([]string{"--no-secrets", tmp}, r, nil)
+	err = pack.RunTargets([]string{tmp}, lint.DirOptions{}, r)
 	if err != nil || !r.HasErrors() || !strings.Contains(r.String(), "bad__pipe") {
 		t.Fatalf("monorepo scan missed subdir .dlt/config.toml: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
@@ -107,7 +109,7 @@ func TestDLTMiseDevRefreshCheck(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")
 	}
-	pack := dlt.New()
+	pack := dlt.Pack
 
 	// Inside a git monorepo, el/.dlt/config.toml checks repo-root mise.dev.toml.
 	tmp := t.TempDir()
@@ -119,7 +121,7 @@ func TestDLTMiseDevRefreshCheck(t *testing.T) {
 	devToml := writeFile(t, filepath.Join(tmp, "mise.dev.toml"), "[env]\nDLT_DATA_DIR = \"scratch\"\nPIPELINES__ALPHA__REFRESH = \"false\"\n")
 
 	r := diag.NewReporter()
-	err := pack.Run([]string{"--no-secrets", el}, r, nil)
+	err := pack.RunTargets([]string{el}, lint.DirOptions{}, r)
 	if err != nil || !r.HasErrors() || !strings.Contains(r.String(), "PIPELINES__ALPHA__REFRESH") || !strings.Contains(r.String(), "PIPELINES__BETA__REFRESH") {
 		t.Fatalf("expected invalid/missing refresh findings for both pipelines: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
@@ -130,14 +132,14 @@ func TestDLTMiseDevRefreshCheck(t *testing.T) {
 
 	// CheckFile on mise.dev.toml also triggers the refresh check.
 	r = diag.NewReporter()
-	err = pack.CheckFile(devToml, r)
+	err = pack.CheckFiles([]string{devToml}, lint.DiffContext{}, r)
 	if err != nil || !r.HasErrors() || !strings.Contains(r.String(), "PIPELINES__ALPHA__REFRESH") {
 		t.Fatalf("CheckFile(mise.dev.toml) expected refresh finding: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
 
 	// CheckFile on .dlt/config.toml also triggers the refresh check.
 	r = diag.NewReporter()
-	err = pack.CheckFile(cfg, r)
+	err = pack.CheckFiles([]string{cfg}, lint.DiffContext{}, r)
 	if err != nil || !r.HasErrors() || !strings.Contains(r.String(), "PIPELINES__BETA__REFRESH") {
 		t.Fatalf("CheckFile(.dlt/config.toml) expected refresh finding: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
@@ -145,7 +147,7 @@ func TestDLTMiseDevRefreshCheck(t *testing.T) {
 	// Valid refresh modes for every declared pipeline pass cleanly.
 	writeFile(t, devToml, "[env]\nDLT_DATA_DIR = \"scratch\"\nPIPELINES__ALPHA__REFRESH = \"drop_sources\"\nPIPELINES__BETA__REFRESH = \"drop_data\"\n")
 	r = diag.NewReporter()
-	err = pack.Run([]string{"--no-secrets", el}, r, nil)
+	err = pack.RunTargets([]string{el}, lint.DirOptions{}, r)
 	if err != nil || r.HasErrors() {
 		t.Fatalf("expected clean run once all pipelines have valid refresh: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
@@ -156,7 +158,7 @@ func TestDLTMiseDevRefreshCheck(t *testing.T) {
 	writeFile(t, filepath.Join(child, ".dlt", "config.toml"), "[runtime]\ndlthub_telemetry = false\n[load]\ndelete_completed_jobs = true\n")
 	writeFile(t, filepath.Join(parent, "mise.dev.toml"), "[env]\nDLT_DATA_DIR = \"scratch\"\n")
 	r = diag.NewReporter()
-	if err := pack.Run([]string{"--no-secrets", child}, r, nil); err != nil || r.HasErrors() {
+	if err := pack.RunTargets([]string{child}, lint.DirOptions{}, r); err != nil || r.HasErrors() {
 		t.Fatalf("should not escape target boundary into parent mise.dev.toml: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
 
@@ -165,14 +167,14 @@ func TestDLTMiseDevRefreshCheck(t *testing.T) {
 	writeFile(t, filepath.Join(nonDLTDev, ".dlt", "config.toml"), "[runtime]\ndlthub_telemetry = false\n[load]\ndelete_completed_jobs = true\n")
 	writeFile(t, filepath.Join(nonDLTDev, "mise.dev.toml"), "[env]\nDBT_TARGET = \"dev\"\n")
 	r = diag.NewReporter()
-	if err := pack.Run([]string{"--no-secrets", nonDLTDev}, r, nil); err != nil || r.HasErrors() {
+	if err := pack.RunTargets([]string{nonDLTDev}, lint.DirOptions{}, r); err != nil || r.HasErrors() {
 		t.Fatalf("non-dlt mise.dev.toml should not trigger refresh error: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
 
 	// Single-file `plumb dlt <file>` must validate .dlt/config.toml and mise.dev.toml (never silent exit 0).
 	badCfg := writeFile(t, filepath.Join(t.TempDir(), ".dlt", "config.toml"), "[runtime]\ndlthub_telemetry = true\n")
 	r = diag.NewReporter()
-	if err := pack.Run([]string{"--no-secrets", badCfg}, r, nil); err != nil || !r.HasErrors() || !strings.Contains(r.String(), "dlthub_telemetry") {
+	if err := pack.RunTargets([]string{badCfg}, lint.DirOptions{}, r); err != nil || !r.HasErrors() || !strings.Contains(r.String(), "dlthub_telemetry") {
 		t.Fatalf("single-file dlt run should validate .dlt/config.toml: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
 	assertRulesAndHints(t, r)
@@ -180,7 +182,7 @@ func TestDLTMiseDevRefreshCheck(t *testing.T) {
 	// Missing [runtime] completely still resolves to dlt/telemetry-disabled.
 	emptyCfg := writeFile(t, filepath.Join(t.TempDir(), ".dlt", "config.toml"), "[load]\ndelete_completed_jobs = true\n")
 	r = diag.NewReporter()
-	if err := pack.CheckFile(emptyCfg, r); err != nil || !r.HasErrors() || !hasRule(r, "dlt/telemetry-disabled") {
+	if err := pack.CheckFiles([]string{emptyCfg}, lint.DiffContext{}, r); err != nil || !r.HasErrors() || !hasRule(r, "dlt/telemetry-disabled") {
 		t.Fatalf("missing [runtime] should emit dlt/telemetry-disabled: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
 	assertRulesAndHints(t, r)
@@ -189,14 +191,14 @@ func TestDLTMiseDevRefreshCheck(t *testing.T) {
 	writeFile(t, filepath.Join(badDevDir, ".dlt", "config.toml"), "[runtime]\ndlthub_telemetry = false\n[load]\ndelete_completed_jobs = true\n")
 	badDev := writeFile(t, filepath.Join(badDevDir, "mise.dev.toml"), "[env]\nDLT_DATA_DIR = \"scratch\"\nPIPELINES__A__REFRESH = \"drop_sources\"\nPIPELINES__B__REFRESH = \"bogus\"\n")
 	r = diag.NewReporter()
-	if err := pack.Run([]string{"--no-secrets", badDev}, r, nil); err != nil || !r.HasErrors() || !strings.Contains(r.String(), "PIPELINES__B__REFRESH") {
+	if err := pack.RunTargets([]string{badDev}, lint.DirOptions{}, r); err != nil || !r.HasErrors() || !strings.Contains(r.String(), "PIPELINES__B__REFRESH") {
 		t.Fatalf("single-file dlt run should flag invalid second refresh key: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
 	assertRulesAndHints(t, r)
 
 	malformedDev := writeFile(t, filepath.Join(badDevDir, "mise.dev.toml"), "[env\nbroken = \n")
 	r = diag.NewReporter()
-	if err := pack.Run([]string{"--no-secrets", malformedDev}, r, nil); err != nil || !r.HasErrors() || !hasRule(r, "dlt/mise-dev-invalid-toml") {
+	if err := pack.RunTargets([]string{malformedDev}, lint.DirOptions{}, r); err != nil || !r.HasErrors() || !hasRule(r, "dlt/mise-dev-invalid-toml") {
 		t.Fatalf("malformed mise.dev.toml should report parse error: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
 	assertRulesAndHints(t, r)
@@ -204,7 +206,7 @@ func TestDLTMiseDevRefreshCheck(t *testing.T) {
 	// Overlapping key "PIPELINES__REFRESH" (empty pipeline name) must be flagged invalid.
 	overlapDev := writeFile(t, filepath.Join(badDevDir, "mise.dev.toml"), "[env]\nPIPELINES__REFRESH = \"drop_sources\"\n")
 	r = diag.NewReporter()
-	if err := pack.Run([]string{"--no-secrets", overlapDev}, r, nil); err != nil || !r.HasErrors() || !strings.Contains(r.String(), "PIPELINES__REFRESH") {
+	if err := pack.RunTargets([]string{overlapDev}, lint.DirOptions{}, r); err != nil || !r.HasErrors() || !strings.Contains(r.String(), "PIPELINES__REFRESH") {
 		t.Fatalf("overlapping PIPELINES__REFRESH key should be flagged invalid: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
 }
@@ -213,10 +215,10 @@ func TestDLTMissingConfigAndImportFallback(t *testing.T) {
 	tmp := t.TempDir()
 	py := writeFile(t, filepath.Join(tmp, "warehouse.py"), "import dlt\ndlt.pipeline('x', dev_mode=True)\n")
 
-	pack := dlt.New()
+	pack := dlt.Pack
 	// Hook mode still runs AST rules when a file imports dlt without .dlt/config.toml.
 	r := diag.NewReporter()
-	err := pack.CheckFile(py, r)
+	err := pack.CheckFiles([]string{py}, lint.DiffContext{}, r)
 	if err != nil || !r.HasErrors() || !hasRule(r, "dlt-hardcoded-dev-mode") {
 		t.Fatalf("expected AST hit via import dlt fallback: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
@@ -224,22 +226,21 @@ func TestDLTMissingConfigAndImportFallback(t *testing.T) {
 	// Non-dlt Python file outside a .dlt project is skipped.
 	other := writeFile(t, filepath.Join(tmp, "other.py"), "x = dict(dev_mode=True)\n")
 	r = diag.NewReporter()
-	err = pack.CheckFile(other, r)
+	err = pack.CheckFiles([]string{other}, lint.DiffContext{}, r)
 	if err != nil || r.HasErrors() {
 		t.Fatalf("expected non-dlt file to be skipped: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
 
 	// Full pack run flags missing .dlt/config.toml AND still runs AST checks on Python files.
 	r = diag.NewReporter()
-	err = pack.Run([]string{"--no-secrets", tmp}, r, nil)
+	err = pack.RunTargets([]string{tmp}, lint.DirOptions{}, r)
 	if err != nil || !r.HasErrors() || !hasRule(r, "dlt/missing-config") || !hasRule(r, "dlt-hardcoded-dev-mode") {
 		t.Fatalf("expected missing .dlt/config.toml AND AST findings: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
 	assertRulesAndHints(t, r)
 
 	// Flags placed after a positional path fail closed instead of silently dropping.
-	r = diag.NewReporter()
-	if err := pack.Run([]string{tmp, "--pipelines-dir", tmp}, r, nil); err == nil {
+	if code := lint.Run([]string{"dlt", tmp, "--pipelines-dir", tmp}, []lint.Pack{pack}, nil, nil, nil, io.Discard, io.Discard); code != 2 {
 		t.Fatal("expected error when flags follow positional target path")
 	}
 }
@@ -272,7 +273,7 @@ func TestDLTRuntimeSchemaStateAndGC(t *testing.T) {
 
 	r := diag.NewReporter()
 	t.Setenv("DLT_DATA_DIR", tmp)
-	err := dlt.New().Run([]string{"--no-secrets", tmp}, r, nil)
+	err := dlt.Pack.RunTargets([]string{tmp}, lint.DirOptions{}, r)
 	if err != nil || !r.HasErrors() {
 		t.Fatalf("expected runtime findings via DLT_DATA_DIR: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
@@ -309,15 +310,20 @@ func TestDLTDuckDBDevSchemas(t *testing.T) {
 		t.Fatalf("duckdb setup: %v (%s)", err, out)
 	}
 	r := diag.NewReporter()
-	err := dlt.New().Run([]string{"--no-secrets", "--duckdb", db, tmp}, r, nil)
+	err := dlt.Pack.RunTargets([]string{tmp}, lint.DirOptions{DuckDB: db}, r)
 	if err != nil || !r.HasErrors() || !hasRule(r, "dlt/duckdb-dev-schemas") {
 		t.Fatalf("expected duckdb dev schema finding: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
 	assertRulesAndHints(t, r)
+	var out, stderr strings.Builder
+	code := lint.Run([]string{"dlt", "--no-secrets", "--duckdb", db, tmp}, []lint.Pack{dlt.Pack}, nil, nil, nil, &out, &stderr)
+	if code != 1 || !strings.Contains(out.String(), "[dlt/duckdb-dev-schemas]") || stderr.Len() != 0 {
+		t.Fatalf("duckdb flag: got %d out=%q stderr=%q", code, out.String(), stderr.String())
+	}
 }
 
 func TestDLTPipelineOverridesOnlyWhenConfigDeclaresPipelines(t *testing.T) {
-	pack := dlt.New()
+	pack := dlt.Pack
 
 	// Embedded pipeline: .dlt/config.toml has only global defaults (no [pipelines.<name>]).
 	embedded := t.TempDir()
@@ -325,12 +331,12 @@ func TestDLTPipelineOverridesOnlyWhenConfigDeclaresPipelines(t *testing.T) {
 	embPy := writeFile(t, filepath.Join(embedded, "warehouse.py"), "import dlt\np = dlt.pipeline('promote', destination='duckdb', dataset_name='mart', pipelines_dir='/tmp/p')\n")
 
 	r := diag.NewReporter()
-	err := pack.Run([]string{"--no-secrets", embedded}, r, nil)
+	err := pack.RunTargets([]string{embedded}, lint.DirOptions{}, r)
 	if err != nil || r.HasErrors() || len(r.Diagnostics()) != 0 {
 		t.Fatalf("expected zero override warning without [pipelines.<name>]: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
 	r = diag.NewReporter()
-	if err := pack.CheckFile(embPy, r); err != nil || r.HasErrors() || len(r.Diagnostics()) != 0 {
+	if err := pack.CheckFiles([]string{embPy}, lint.DiffContext{}, r); err != nil || r.HasErrors() || len(r.Diagnostics()) != 0 {
 		t.Fatalf("CheckFile should skip override warning without [pipelines.<name>]: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
 
@@ -340,7 +346,7 @@ func TestDLTPipelineOverridesOnlyWhenConfigDeclaresPipelines(t *testing.T) {
 	confPy := writeFile(t, filepath.Join(conflicting, "warehouse.py"), "import dlt\np = dlt.pipeline('promote', destination='duckdb', dataset_name='mart')\n")
 
 	r = diag.NewReporter()
-	if err := pack.Run([]string{"--no-secrets", conflicting}, r, nil); err != nil || r.HasErrors() || !hasRule(r, "dlt-pipeline-overrides-config") {
+	if err := pack.RunTargets([]string{conflicting}, lint.DirOptions{}, r); err != nil || r.HasErrors() || !hasRule(r, "dlt-pipeline-overrides-config") {
 		t.Fatalf("expected advisory override warning when [pipelines.<name>] is declared: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
 	assertRulesAndHints(t, r)
@@ -349,8 +355,59 @@ func TestDLTPipelineOverridesOnlyWhenConfigDeclaresPipelines(t *testing.T) {
 	}
 
 	r = diag.NewReporter()
-	if err := pack.CheckFile(confPy, r); err != nil || r.HasErrors() || !hasRule(r, "dlt-pipeline-overrides-config") {
+	if err := pack.CheckFiles([]string{confPy}, lint.DiffContext{}, r); err != nil || r.HasErrors() || !hasRule(r, "dlt-pipeline-overrides-config") {
 		t.Fatalf("CheckFile expected advisory override warning when [pipelines.<name>] is declared: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
 	assertRulesAndHints(t, r)
+}
+
+func TestDLTRuntimeFlagsArePerInvocation(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, ".dlt", "config.toml"), "[runtime]\ndlthub_telemetry = false\n[load]\ndelete_completed_jobs = true\n")
+	data := t.TempDir()
+	writeFile(t, filepath.Join(data, "pipelines", "demo", "state.json"), `{"dataset_name":"raw_20261209120000"}`)
+	t.Setenv("DLT_DATA_DIR", data)
+	packs := []lint.Pack{dlt.Pack}
+	run := func(code int, want string, flags ...string) {
+		t.Helper()
+		var out, stderr strings.Builder
+		args := append([]string{"dlt", "--json", "--no-secrets"}, flags...)
+		got := lint.Run(append(args, dir), packs, nil, nil, nil, &out, &stderr)
+		if got != code || !strings.Contains(out.String(), want) || stderr.Len() != 0 {
+			t.Fatalf("%v: got %d out=%q stderr=%q", args, got, out.String(), stderr.String())
+		}
+	}
+	run(0, "[]", "--pipelines-dir", t.TempDir())
+	run(1, "dlt/dev-mode-timestamped-dataset")
+}
+
+func TestRefreshKeyOrderAndNormalization(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, ".dlt", "config.toml")
+	writeFile(t, cfg, "[pipelines.z]\n[pipelines.alpha]\n[pipelines.b]\n")
+	dev := writeFile(t, filepath.Join(dir, "mise.dev.toml"), `[env]
+PIPELINES__aLpHa__REFRESH = "drop_resources"
+PIPELINES____REFRESH = "drop_data"
+PIPELINES__Z__REFRESH = 123
+PIPELINES__REFRESH = "drop_data"
+PIPELINES__B__REFRESH = false
+`)
+	r := diag.NewReporter()
+	if err := dlt.Pack.CheckFiles([]string{dev}, lint.DiffContext{}, r); err != nil {
+		t.Fatal(err)
+	}
+	ds := r.Diagnostics()
+	if len(ds) != 2 || ds[0].RuleID != "dlt/mise-dev-invalid-refresh" || ds[1].RuleID != "dlt/mise-dev-missing-refresh" {
+		t.Fatalf("expected invalid then missing: %+v", ds)
+	}
+	if !strings.Contains(ds[0].Message, "(PIPELINES____REFRESH, PIPELINES__Z__REFRESH, PIPELINES__REFRESH, PIPELINES__B__REFRESH)") ||
+		!strings.Contains(ds[1].Message, "(PIPELINES__Z__REFRESH, PIPELINES__B__REFRESH =") {
+		t.Fatalf("unexpected key order or casing: %+v", ds)
+	}
+	writeFile(t, cfg, "[runtime]\ndlthub_telemetry = false\n")
+	writeFile(t, dev, "[env]\nDLT_DATA_DIR = 'dev'\n")
+	r = diag.NewReporter()
+	if err := dlt.Pack.CheckFiles([]string{dev}, lint.DiffContext{}, r); err != nil || len(r.Diagnostics()) != 1 || !hasRule(r, "dlt/mise-dev-missing-refresh") {
+		t.Fatalf("DLT-only overlay: %v, %v", err, r.Diagnostics())
+	}
 }

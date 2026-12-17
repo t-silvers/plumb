@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/t-silvers/plumb/internal/diag"
+	"github.com/t-silvers/plumb/internal/engine"
+	"github.com/t-silvers/plumb/internal/lint"
 	"github.com/t-silvers/plumb/internal/packs/dbt"
 )
 
@@ -51,7 +53,7 @@ func hasRule(r *diag.Reporter, ruleID string) bool {
 
 func TestDBTProfilesPortabilityAndDuckLakePersistence(t *testing.T) {
 	tmp := t.TempDir()
-	pack := dbt.New()
+	pack := dbt.Pack
 
 	// Non-DuckDB profiles (no `path:` field) + top-level `config:` must pass cleanly.
 	nonDuckDB := writeFile(t, filepath.Join(tmp, "pg", "profiles.yml"), `
@@ -67,7 +69,7 @@ analytics:
       dbname: warehouse
 `)
 	r := diag.NewReporter()
-	if err := pack.CheckFile(nonDuckDB, r); err != nil || r.HasErrors() {
+	if err := pack.CheckFiles([]string{nonDuckDB}, lint.DiffContext{}, r); err != nil || r.HasErrors() {
 		t.Fatalf("expected clean non-DuckDB profiles.yml with top-level config, hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
 
@@ -107,7 +109,7 @@ demo:
       config_options:
 `)
 	r = diag.NewReporter()
-	if err := pack.CheckFile(good, r); err != nil || r.HasErrors() {
+	if err := pack.CheckFiles([]string{good}, lint.DiffContext{}, r); err != nil || r.HasErrors() {
 		t.Fatalf("expected clean profiles.yml, hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
 
@@ -250,7 +252,7 @@ demo:
 		t.Run(tc.name, func(t *testing.T) {
 			p := writeFile(t, filepath.Join(tmp, tc.name, "profiles.yml"), tc.yaml)
 			r := diag.NewReporter()
-			err := pack.CheckFile(p, r)
+			err := pack.CheckFiles([]string{p}, lint.DiffContext{}, r)
 			if err != nil || !r.HasErrors() || !strings.Contains(r.String(), tc.want) {
 				t.Fatalf("expected finding containing %q: hasErr=%v err=%v out=%q", tc.want, r.HasErrors(), err, r.String())
 			}
@@ -269,7 +271,7 @@ demo:
 	// Single host-local path violation emits strictly one dbt/portable-path diagnostic with YAML line > 0.
 	single := writeFile(t, filepath.Join(tmp, "single-line-check", "profiles.yml"), "demo:\n  target: dev\n  outputs:\n    dev:\n      type: duckdb\n      path: /Users/alice/warehouse.duckdb\n")
 	r = diag.NewReporter()
-	if err := pack.CheckFile(single, r); err != nil || len(r.Diagnostics()) != 1 || r.Diagnostics()[0].RuleID != "dbt/portable-path" || r.Diagnostics()[0].Line != 6 {
+	if err := pack.CheckFiles([]string{single}, lint.DiffContext{}, r); err != nil || len(r.Diagnostics()) != 1 || r.Diagnostics()[0].RuleID != "dbt/portable-path" || r.Diagnostics()[0].Line != 6 {
 		t.Fatalf("expected single line-6 dbt/portable-path diagnostic, got err=%v diags=%+v", err, r.Diagnostics())
 	}
 }
@@ -287,9 +289,9 @@ func TestDBTDiscoveryAndGitignoreInSubdir(t *testing.T) {
 	// Non-root profiles.yml under .dbt/ must still be discovered and validated.
 	writeFile(t, filepath.Join(tmp, ".dbt", "profiles.yml"), "demo:\n  target: dev\n  outputs:\n    dev:\n      type: duckdb\n      path: /Users/alice/dev.duckdb\n")
 
-	pack := dbt.New()
+	pack := dbt.Pack
 	r := diag.NewReporter()
-	err := pack.Run([]string{"--no-secrets", tmp}, r, nil)
+	err := pack.RunTargets([]string{tmp}, lint.DirOptions{}, r)
 	if err != nil || !r.HasErrors() || !strings.Contains(r.String(), "/Users/alice") || !strings.Contains(r.String(), "target/") {
 		t.Fatalf("expected .dbt/profiles.yml + gitignore findings: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
@@ -302,7 +304,7 @@ func TestDBTDiscoveryAndGitignoreInSubdir(t *testing.T) {
 	writeFile(t, filepath.Join(tmp, ".dbt", "profiles.yml"), "demo:\n  target: dev\n  outputs:\n    dev:\n      type: duckdb\n      path: \"{{ env_var('DBT_DUCKDB_PATH') }}\"\n")
 	writeFile(t, filepath.Join(tmp, ".gitignore"), "/transform/target/\n/transform/logs/\n/transform/dbt_packages/\n")
 	r = diag.NewReporter()
-	err = pack.Run([]string{"--no-secrets", tmp}, r, nil)
+	err = pack.RunTargets([]string{tmp}, lint.DirOptions{}, r)
 	if err != nil || r.HasErrors() {
 		t.Fatalf("expected clean run once artifacts are gitignored: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
@@ -313,9 +315,9 @@ func TestDBTSecretScanOnFileAndProjectModels(t *testing.T) {
 	fakePAT := "ghp_" + "aB3dE5fG7hI9jK1mN3pQ5rS7tU9vW1xY3zA5"
 	prof := writeFile(t, filepath.Join(tmp, "profiles.yml"), "demo:\n  target: dev\n  outputs:\n    dev:\n      type: duckdb\n      path: \"{{ env_var('DBT_DUCKDB_PATH') }}\"\n      token: "+fakePAT+"\n")
 
-	pack := dbt.New()
+	pack := dbt.Pack
 	r := diag.NewReporter()
-	err := pack.Run([]string{prof}, r, nil)
+	err := pack.RunTargets([]string{prof}, lint.DirOptions{ScanSecrets: engine.ScanSecrets}, r)
 	if err != nil || !r.HasErrors() || !strings.Contains(r.String(), "github-pat") {
 		t.Fatalf("single-file dbt run should scan secrets: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
@@ -325,7 +327,7 @@ func TestDBTSecretScanOnFileAndProjectModels(t *testing.T) {
 	writeFile(t, filepath.Join(proj, "dbt_project.yml"), "name: demo\n")
 	writeFile(t, filepath.Join(proj, "models", "leak.sql"), "-- token="+fakePAT+"\nSELECT 1\n")
 	r = diag.NewReporter()
-	err = pack.Run([]string{proj}, r, nil)
+	err = pack.RunTargets([]string{proj}, lint.DirOptions{ScanSecrets: engine.ScanSecrets}, r)
 	if err != nil || !r.HasErrors() || !strings.Contains(r.String(), "github-pat") {
 		t.Fatalf("directory dbt run should scan models/ for secrets: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}

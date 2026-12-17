@@ -13,6 +13,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/t-silvers/plumb/internal/diag"
+	"github.com/t-silvers/plumb/internal/lint"
 )
 
 func copyFixture(t *testing.T, src, dst string) string {
@@ -84,7 +85,7 @@ func TestRuleFixtures(t *testing.T) {
 		src := filepath.Join("testdata", name)
 		p := copyFixture(t, src, filepath.Join(t.TempDir(), "Taskfile.yml"))
 		r := diag.NewReporter()
-		if err := pack.CheckFile(p, r); err != nil {
+		if err := pack.CheckFiles([]string{p}, lint.DiffContext{}, r); err != nil {
 			t.Fatalf("CheckFile(%s): %v", name, err)
 		}
 		assertFixtureExpectations(t, src, r)
@@ -96,7 +97,7 @@ func TestRuleFixtures(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := diag.NewReporter()
-	if err := pack.CheckFile(empty, r); err != nil {
+	if err := pack.CheckFiles([]string{empty}, lint.DiffContext{}, r); err != nil {
 		t.Fatal(err)
 	}
 	assertCounts(t, r, map[string]int{}, map[string]int{})
@@ -105,7 +106,7 @@ func TestRuleFixtures(t *testing.T) {
 	if err := os.WriteFile(bad, []byte("tasks: [\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := pack.CheckFile(bad, diag.NewReporter()); err == nil {
+	if err := pack.CheckFiles([]string{bad}, lint.DiffContext{}, diag.NewReporter()); err == nil {
 		t.Fatal("expected YAML syntax error on malformed Taskfile")
 	}
 }
@@ -260,7 +261,7 @@ func TestWorkspaceIncludesDiscoveryAndSkips(t *testing.T) {
 
 	// Full directory run finds all included leaks while leaving root Taskfile.yml clean.
 	r := diag.NewReporter()
-	if err := pack.Run([]string{ws}, r, nil); err != nil {
+	if err := pack.RunTargets([]string{ws}, lint.DirOptions{}, r); err != nil {
 		t.Fatal(err)
 	}
 	assertCounts(t, r,
@@ -283,7 +284,7 @@ func TestWorkspaceIncludesDiscoveryAndSkips(t *testing.T) {
 		{symOps, 1, 0},
 	} {
 		r = diag.NewReporter()
-		if err := pack.Run([]string{tc.dir}, r, nil); err != nil {
+		if err := pack.RunTargets([]string{tc.dir}, lint.DirOptions{}, r); err != nil {
 			t.Fatal(err)
 		}
 		wantAdv := map[string]int{}
@@ -305,7 +306,7 @@ func TestWorkspaceIncludesDiscoveryAndSkips(t *testing.T) {
 		copyFixture(t, filepath.Join("testdata", "errors.yml"), p)
 	}
 	r = diag.NewReporter()
-	if err := pack.Run([]string{ws}, r, nil); err != nil {
+	if err := pack.RunTargets([]string{ws}, lint.DirOptions{}, r); err != nil {
 		t.Fatal(err)
 	}
 	assertCounts(t, r,
@@ -317,7 +318,7 @@ func TestWorkspaceIncludesDiscoveryAndSkips(t *testing.T) {
 			t.Fatal(err)
 		}
 		r = diag.NewReporter()
-		if err := pack.CheckFiles(skippedPaths, r); err != nil {
+		if err := pack.CheckFiles(skippedPaths, lint.DiffContext{}, r); err != nil {
 			t.Fatal(err)
 		}
 		assertCounts(t, r, map[string]int{}, map[string]int{})
@@ -330,7 +331,7 @@ func TestWorkspaceIncludesDiscoveryAndSkips(t *testing.T) {
 			t.Fatal(err)
 		}
 		r = diag.NewReporter()
-		if err := pack.Run([]string{nested}, r, nil); err != nil {
+		if err := pack.RunTargets([]string{nested}, lint.DirOptions{}, r); err != nil {
 			t.Fatal(err)
 		}
 		assertCounts(t, r, map[string]int{}, map[string]int{})
@@ -339,7 +340,7 @@ func TestWorkspaceIncludesDiscoveryAndSkips(t *testing.T) {
 	// Standalone non-git directory named `taskfiles/` with its own root Taskfile.yml is not treated as included.
 	standalone := copyFixture(t, filepath.Join("testdata", "workspace", "Taskfile.yml"), filepath.Join(t.TempDir(), "taskfiles", "Taskfile.yml"))
 	r = diag.NewReporter()
-	if err := pack.CheckFile(standalone, r); err != nil {
+	if err := pack.CheckFiles([]string{standalone}, lint.DiffContext{}, r); err != nil {
 		t.Fatal(err)
 	}
 	assertCounts(t, r, map[string]int{}, map[string]int{})
@@ -369,10 +370,85 @@ func TestFastGateAdvisories(t *testing.T) {
 				t.Fatal(err)
 			}
 			r := diag.NewReporter()
-			if err := pack.CheckFile(p, r); err != nil {
+			if err := pack.CheckFiles([]string{p}, lint.DiffContext{}, r); err != nil {
 				t.Fatal(err)
 			}
 			assertCounts(t, r, map[string]int{}, tc.wantAdv)
 		})
+	}
+}
+
+func TestScalarRuleOrderAndContext(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "Taskfile.yml")
+	const src = `tasks:
+  build:
+    desc: 'Build'
+    vars:
+      FIRST: &ref {ref: .MATCH}
+      SECOND: *ref
+      THIRD: {ref: [.MATCH]}
+    cmds: ['echo {{ .MATCH }}', 'a,b']
+`
+	if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := diag.NewReporter()
+	if err := New().CheckFiles([]string{path}, lint.DiffContext{}, r); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, d := range r.Diagnostics() {
+		got = append(got, fmt.Sprintf("%d:%d %s %s", d.Line, d.Col, d.Severity, d.RuleID))
+	}
+	want := []string{
+		"5:25 error taskfile/builtin-var-collision",
+		"8:12 error taskfile/builtin-var-collision",
+		"3:11 advisory taskfile/unnecessary-single-quotes",
+		"8:12 advisory taskfile/spaced-go-template",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("scalar context and order: %v", got)
+	}
+}
+
+func TestLocalIncludeCycleAndLexicalBase(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "Taskfile.yml")
+	child := filepath.Join(dir, "child.yml")
+	real := filepath.Join(dir, "real", "include.yml")
+	if err := os.Mkdir(filepath.Dir(real), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for path, body := range map[string]string{
+		root:  "includes: {ops: link.yml}\n",
+		real:  "includes: {next: child.yml}\n",
+		child: "includes: {back: Taskfile.yml}\n",
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(real, filepath.Join(dir, "link.yml")); err != nil {
+		t.Fatal(err)
+	}
+	var resolver includeResolver
+	got := resolver.includesOf(root)
+	for _, p := range []string{real, child} {
+		resolved, err := filepath.EvalSymlinks(p)
+		if err != nil || !got[resolved] {
+			t.Fatalf("missing %s: %v, %v", p, got, err)
+		}
+	}
+	if len(got) != 2 {
+		t.Fatalf("cycle should exclude root: %v", got)
+	}
+}
+
+func TestShellSearchFirstOffset(t *testing.T) {
+	if ok, line := hasNegatedPipeline(parseShell("echo ok\n! a |& b\n! c | d")); !ok || line != 1 {
+		t.Fatalf("first negated pipe: %v at %d", ok, line)
+	}
+	if ok, _ := hasNegatedPipeline(nil); ok || hasShellPipeline(nil) {
+		t.Fatal("nil shell parse matched a pipeline")
 	}
 }

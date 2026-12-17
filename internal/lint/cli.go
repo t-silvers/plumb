@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"slices"
@@ -27,120 +28,118 @@ func Run(args []string, packs []Pack, builtinTools []string, scanSecrets SecretS
 		return 0
 	}
 
-	switch args[0] {
-	case "audit":
-		return runAudit(args[1:], packs, scanSecrets, stdout, stderr)
-	case "check":
-		return runCheck(args[1:], packs, scanSecrets, stdout, stderr)
+	name, args := args[0], args[1:]
+	switch name {
 	case "hook":
-		return runHook(args[1:], packs, scanSecrets, stdin, stdout, stderr)
+		return runHook(args, packs, scanSecrets, stdin, stdout, stderr)
 	case "doctor":
-		return runDoctor(args[1:], packs, builtinTools, stdout, stderr)
-	default:
-		for _, p := range packs {
-			if p.Name() == args[0] {
-				return runPack(p, args[1:], stdout, stderr)
-			}
-		}
-		fmt.Fprintf(stderr, "error: unknown command %q\n", args[0])
+		return runDoctor(args, packs, builtinTools, stdout, stderr)
+	}
+	p := lookupPack(packs, name)
+	if p == nil && name != "check" && name != "audit" {
+		fmt.Fprintf(stderr, "error: unknown command %q\n", name)
 		printUsage(stderr, packs)
 		return 2
 	}
-}
 
-func runAudit(args []string, packs []Pack, scanSecrets SecretScanner, stdout, stderr io.Writer) int {
-	flags := flag.NewFlagSet("plumb audit", flag.ContinueOnError)
+	flags := flag.NewFlagSet("plumb "+name, flag.ContinueOnError)
 	flags.SetOutput(stderr)
-	noSecrets := flags.Bool("no-secrets", false, "skip Betterleaks secret scan")
 	jsonOut := flags.Bool("json", false, "emit diagnostics as JSON")
+	var opts DirOptions
+	var branch string
+	var changed, secrets, noSecrets bool
+	if name == "check" {
+		flags.BoolVar(&secrets, "secrets", false, "also scan files for secrets")
+		flags.StringVar(&branch, "branch", "", "check files changed since merge-base with base ref")
+		flags.BoolVar(&changed, "changed", false, "check uncommitted tracked and untracked files")
+	} else if name == "audit" || p.Secrets {
+		flags.BoolVar(&noSecrets, "no-secrets", false, "skip Betterleaks secret scan")
+	}
+	if name == "dlt" {
+		flags.StringVar(&opts.PipelinesDir, "pipelines-dir", "", "live dlt pipelines_dir for schema/state/GC checks")
+		flags.StringVar(&opts.DuckDB, "duckdb", "", "DuckDB file for timestamped dev_mode schema check")
+	}
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
 		return 2
 	}
-	if flags.NArg() > 1 {
-		fmt.Fprintf(stderr, "error: expected at most one target directory (pass flags before the path): %v\n", flags.Args())
+
+	r := diag.NewReporter()
+	var err error
+	if noSecrets || (name == "check" && !secrets) {
+		scanSecrets = nil
+	}
+	switch name {
+	case "audit":
+		err = runAudit(flags.Args(), packs, scanSecrets, r)
+	case "check":
+		err = runCheck(flags.Args(), branch, changed, packs, scanSecrets, r)
+	default:
+		if p.Secrets {
+			opts.ScanSecrets = scanSecrets
+		}
+		err = p.RunTargets(flags.Args(), opts, r)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
+	return finish(r, *jsonOut, stdout)
+}
+
+// Render only completed runs. Operational failures suppress partial findings.
+func finish(r *diag.Reporter, jsonOut bool, stdout io.Writer) int {
+	if jsonOut {
+		_ = r.WriteJSON(stdout)
+	} else {
+		_ = r.WriteText(stdout, diag.TextOptions{})
+	}
+	if r.HasErrors() {
+		return 1
+	}
+	return 0
+}
+
+func lookupPack(packs []Pack, name string) *Pack {
+	for i := range packs {
+		if packs[i].Name == name {
+			return &packs[i]
+		}
+	}
+	return nil
+}
+
+func runAudit(args []string, packs []Pack, scanSecrets SecretScanner, r *diag.Reporter) error {
+	if len(args) > 1 {
+		return fmt.Errorf("expected at most one target directory (pass flags before the path): %v", args)
+	}
 	target := "."
-	if flags.NArg() == 1 {
-		target = flags.Arg(0)
+	if len(args) == 1 {
+		target = args[0]
 	}
 	info, err := os.Stat(target)
 	if err != nil {
-		fmt.Fprintf(stderr, "error: path not found: %s\n", target)
-		return 2
+		return fmt.Errorf("path not found: %s", target)
 	}
 	if !info.IsDir() {
-		fmt.Fprintf(stderr, "error: %s is not a directory (pass a directory to `plumb audit` or use `plumb check <file>`)\n", target)
-		return 2
+		return fmt.Errorf("%s is not a directory (pass a directory to `plumb audit` or use `plumb check <file>`)", target)
 	}
-
-	r := diag.NewReporter()
 	for _, p := range packs {
-		ap, ok := p.(AuditPack)
-		if !ok {
-			continue
-		}
-		if _, err := ap.AuditDir(target, r); err != nil {
-			fmt.Fprintf(stderr, "error: (%s): %v\n", p.Name(), err)
-			return 2
+		if err := p.CheckDir(target, DirOptions{Audit: true}, r); err != nil {
+			return fmt.Errorf("(%s): %w", p.Name, err)
 		}
 	}
-	if !*noSecrets && scanSecrets != nil {
+	if scanSecrets != nil {
 		if err := scanSecrets(target, r); err != nil {
-			fmt.Fprintf(stderr, "error: (secrets): %v\n", err)
-			return 2
+			return fmt.Errorf("(secrets): %w", err)
 		}
 	}
-	if *jsonOut {
-		_ = r.WriteJSON(stdout)
-	} else {
-		_ = r.WriteText(stdout, false)
-	}
-	if r.HasErrors() {
-		return 1
-	}
-	return 0
+	return nil
 }
 
-func runCheck(args []string, packs []Pack, scanSecrets SecretScanner, stdout, stderr io.Writer) int {
-	flags := flag.NewFlagSet("plumb check", flag.ContinueOnError)
-	flags.SetOutput(stderr)
-	secrets := flags.Bool("secrets", false, "also scan files for secrets")
-	branch := flags.String("branch", "", "check files changed since merge-base with base ref")
-	changed := flags.Bool("changed", false, "check uncommitted tracked and untracked files")
-	jsonOut := flags.Bool("json", false, "emit diagnostics as JSON")
-	if err := flags.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
-	}
-	files, diff, err := resolveCheckFiles(flags.Args(), *branch, *changed)
-	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return 2
-	}
-
-	r := diag.NewReporter()
-	if err := checkFiles(files, diff, packs, *secrets, scanSecrets, r); err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return 2
-	}
-	if *jsonOut {
-		_ = r.WriteJSON(stdout)
-	} else {
-		_ = r.WriteText(stdout, false)
-	}
-	if r.HasErrors() {
-		return 1
-	}
-	return 0
-}
-
-func checkFiles(files []string, diff DiffContext, packs []Pack, secrets bool, scanSecrets SecretScanner, r *diag.Reporter) error {
+func checkFiles(files []string, diff DiffContext, packs []Pack, scanSecrets SecretScanner, r *diag.Reporter) error {
 	existing := make([]string, 0, len(files))
 	for _, path := range files {
 		info, err := os.Stat(path)
@@ -159,25 +158,11 @@ func checkFiles(files []string, diff DiffContext, packs []Pack, secrets bool, sc
 		return nil
 	}
 	for _, p := range packs {
-		if dp, ok := p.(DiffPack); ok {
-			if err := dp.CheckFilesWithDiff(existing, diff, r); err != nil {
-				return fmt.Errorf("(%s): %w", p.Name(), err)
-			}
-			continue
-		}
-		if bp, ok := p.(BatchPack); ok {
-			if err := bp.CheckFiles(existing, r); err != nil {
-				return fmt.Errorf("(%s): %w", p.Name(), err)
-			}
-			continue
-		}
-		for _, path := range existing {
-			if err := p.CheckFile(path, r); err != nil {
-				return fmt.Errorf("(%s): %w", p.Name(), err)
-			}
+		if err := p.CheckFiles(existing, diff, r); err != nil {
+			return fmt.Errorf("(%s): %w", p.Name, err)
 		}
 	}
-	if secrets {
+	if scanSecrets != nil {
 		for _, path := range existing {
 			if err := scanSecrets(path, r); err != nil {
 				return fmt.Errorf("(secrets): %w", err)
@@ -187,9 +172,9 @@ func checkFiles(files []string, diff DiffContext, packs []Pack, secrets bool, sc
 	return nil
 }
 
-func resolveCheckFiles(positional []string, branch string, changed bool) ([]string, DiffContext, error) {
+func runCheck(files []string, branch string, changed bool, packs []Pack, scanSecrets SecretScanner, r *diag.Reporter) error {
 	modes := 0
-	if len(positional) > 0 {
+	if len(files) > 0 {
 		modes++
 	}
 	if branch != "" {
@@ -199,42 +184,22 @@ func resolveCheckFiles(positional []string, branch string, changed bool) ([]stri
 		modes++
 	}
 	if modes == 0 {
-		return nil, DiffContext{}, errors.New("plumb check requires file paths, --branch <ref>, or --changed")
+		return errors.New("plumb check requires file paths, --branch <ref>, or --changed")
 	}
 	if modes > 1 {
-		return nil, DiffContext{}, errors.New("file paths, --branch, and --changed are mutually exclusive")
+		return errors.New("file paths, --branch, and --changed are mutually exclusive")
 	}
+	var diff DiffContext
+	var err error
 	if branch != "" {
-		return branchFiles(branch)
+		files, diff, err = branchFiles(branch)
+	} else if changed {
+		files, diff, err = changedFilesIn("")
 	}
-	if changed {
-		return changedFiles()
+	if err != nil {
+		return err
 	}
-	return positional, DiffContext{}, nil
-}
-
-func runPack(p Pack, args []string, stdout, stderr io.Writer) int {
-	r := diag.NewReporter()
-	errCfg := &packOutputConfig{Writer: stderr}
-	if err := p.Run(args, r, errCfg); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		var flagErr FlagError
-		if !errors.As(err, &flagErr) {
-			fmt.Fprintf(stderr, "error: %v\n", err)
-		}
-		return 2
-	}
-	if errCfg.jsonOut {
-		_ = r.WriteJSON(stdout)
-	} else {
-		_ = r.WriteText(stdout, false)
-	}
-	if r.HasErrors() {
-		return 1
-	}
-	return 0
+	return checkFiles(files, diff, packs, scanSecrets, r)
 }
 
 func runDoctor(args []string, packs []Pack, builtinTools []string, stdout, stderr io.Writer) int {
@@ -242,41 +207,29 @@ func runDoctor(args []string, packs []Pack, builtinTools []string, stdout, stder
 	if len(args) > 0 {
 		selected = nil
 		for _, name := range args {
-			matched := false
-			for _, p := range packs {
-				if p.Name() == name {
-					selected = append(selected, p)
-					matched = true
-					break
-				}
-			}
-			if !matched {
+			p := lookupPack(packs, name)
+			if p == nil {
 				fmt.Fprintf(stderr, "error: unknown pack %q\n", name)
 				return 2
 			}
+			selected = append(selected, *p)
 		}
 	}
-
 	for _, name := range builtinTools {
 		fmt.Fprintf(stdout, "%-12s OK (in-process)\n", name)
 	}
 
-	seen := map[string]bool{}
-	var checks []ToolCheck
+	checks := map[string]ToolCheck{}
 	for _, p := range selected {
-		for _, tc := range p.Tools() {
-			if !seen[tc.Name] {
-				seen[tc.Name] = true
-				checks = append(checks, tc)
+		for _, tc := range p.Tools {
+			if _, ok := checks[tc.Name]; !ok {
+				checks[tc.Name] = tc
 			}
 		}
 	}
-	slices.SortFunc(checks, func(a, b ToolCheck) int {
-		return strings.Compare(a.Name, b.Name)
-	})
-
 	ok := true
-	for _, tc := range checks {
+	for _, name := range slices.Sorted(maps.Keys(checks)) {
+		tc := checks[name]
 		bin, err := exec.LookPath(tc.Name)
 		if err != nil {
 			status := "MISSING"
@@ -292,7 +245,8 @@ func runDoctor(args []string, packs []Pack, builtinTools []string, stdout, stder
 			continue
 		}
 		out, _ := exec.Command(bin, tc.VersionArg).CombinedOutput()
-		ver := strings.TrimSpace(string(bytes.SplitN(bytes.TrimSpace(out), []byte("\n"), 2)[0]))
+		line, _, _ := bytes.Cut(bytes.TrimSpace(out), []byte("\n"))
+		ver := strings.TrimSpace(string(line))
 		fmt.Fprintf(stdout, "%-12s OK (%s)\n", tc.Name, ver)
 	}
 	if !ok {
@@ -308,7 +262,7 @@ func printUsage(w io.Writer, packs []Pack) {
 	fmt.Fprintln(w, "  check <files...>  Check explicit files, --branch <ref>, or --changed")
 	fmt.Fprintln(w, "  hook stop         Agent Stop-hook adapter (--harness codex|antigravity|claude)")
 	for _, p := range packs {
-		fmt.Fprintf(w, "  %-17s %s\n", p.Name(), p.Summary())
+		fmt.Fprintf(w, "  %-17s %s\n", p.Name, p.Summary)
 	}
 	fmt.Fprintln(w, "  doctor [pack...]  Check required and optional tools")
 }

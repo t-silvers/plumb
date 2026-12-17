@@ -134,10 +134,10 @@ func TestJSONCDecodingAndPositions(t *testing.T) {
   },
 }
 `
-	// Direct DecodeJSONC preserves quoted strings containing comment/comma tokens.
-	doc, err := engine.DecodeJSONC(cuecontext.New(), "biome.jsonc", []byte(src))
+	// Direct DecodeJSON preserves quoted strings containing comment/comma tokens.
+	doc, err := engine.DecodeJSON(cuecontext.New(), "biome.jsonc", []byte(src))
 	if err != nil {
-		t.Fatalf("DecodeJSONC: %v", err)
+		t.Fatalf("DecodeJSON: %v", err)
 	}
 	gotURL, err := doc.LookupPath(cue.ParsePath("url")).String()
 	if err != nil || gotURL != `https://example.com//keep/*literal*/"q",]` {
@@ -155,5 +155,31 @@ vcs?: {
 	diags := validateCUE(t, schema, "biome.jsonc", src).Diagnostics()
 	if len(diags) != 1 || diags[0].RuleID != "test/no-vcs-ignore" || diags[0].Line != 7 || diags[0].Col != 22 {
 		t.Fatalf("expected 1 diagnostic at 7:22, got %+v", diags)
+	}
+}
+
+func TestLiteralSelectorsAndListTypes(t *testing.T) {
+	doc := cuecontext.New().CompileString(`config: {"extend-select":["E"], empty:[], wrong:[1], scalar:"E", nothing:null}`)
+	if err := doc.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := engine.StringList(engine.Lookup(doc, "config", "extend-select")); !ok || len(got) != 1 || got[0] != "E" {
+		t.Fatalf("literal field: %v %v", got, ok)
+	}
+	if got, ok := engine.StringList(engine.Lookup(doc, "config", "empty")); !ok || len(got) != 0 {
+		t.Fatalf("empty list: %v %v", got, ok)
+	}
+	for _, key := range []string{"wrong", "scalar", "nothing", "missing"} {
+		if got, ok := engine.StringList(engine.Lookup(doc, "config", key)); ok || got != nil {
+			t.Fatalf("%s: %v %v", key, got, ok)
+		}
+	}
+	if engine.Lookup(doc, "absent", "child").Exists() {
+		t.Fatal("unexpected child of absent field")
+	}
+	r := diag.NewReporter()
+	engine.EmitAt(r, "original", cue.Value{}.Pos(), diag.Diagnostic{RuleID: "test/no-position"})
+	if d := r.Diagnostics()[0]; d.Path != "original" || d.Line != 0 || d.Col != 0 {
+		t.Fatalf("missing position: %+v", d)
 	}
 }

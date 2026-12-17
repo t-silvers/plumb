@@ -115,17 +115,9 @@ func ScanSecrets(target string, r *diag.Reporter) error {
 		return nil
 	}
 	// Non-git fallback: skip binaries and common vendored/cache directories.
-	return filepath.WalkDir(target, func(p string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if d.IsDir() {
-			name := d.Name()
-			if p != target && (IsSkippedDir(name) || name == "target" || name == "dbt_packages" || name == "logs" || (strings.HasPrefix(name, ".") && name != ".dlt" && name != ".dbt")) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
+	return WalkFiles(target, func(name string) bool {
+		return IsSkippedDir(name) || name == "target" || name == "dbt_packages" || name == "logs" || (strings.HasPrefix(name, ".") && name != ".dlt" && name != ".dbt")
+	}, func(p string, d fs.DirEntry) error {
 		if !d.Type().IsRegular() {
 			return nil
 		}
@@ -155,13 +147,12 @@ func scanPath(eng *secretEngine, path string, r *diag.Reporter) error {
 			ruleID = "secrets/" + ruleID
 		}
 		r.Emit(diag.Diagnostic{
-			Path:     p,
-			Line:     h.Location.StartLine,
-			Col:      h.Location.StartColumn,
-			RuleID:   ruleID,
-			Severity: diag.SeverityError,
-			Message:  h.Description,
-			Hint:     secretRemediationHint,
+			Path:    p,
+			Line:    h.Location.StartLine,
+			Col:     h.Location.StartColumn,
+			RuleID:  ruleID,
+			Message: h.Description,
+			Hint:    secretRemediationHint,
 		})
 		return nil
 	})

@@ -24,7 +24,7 @@ import (
 )
 
 func TestCLICheckHookAndDoctor(t *testing.T) {
-	packs := []lint.Pack{dlt.New(), mise.New()}
+	packs := []lint.Pack{dlt.Pack, mise.Pack}
 	inProcess := []string{"cue", "betterleaks"}
 
 	tmp := t.TempDir()
@@ -109,7 +109,7 @@ func TestCLICheckHookAndDoctor(t *testing.T) {
 }
 
 func TestCLIBranchAndChangedScoping(t *testing.T) {
-	packs := []lint.Pack{dlt.New(), mise.New()}
+	packs := []lint.Pack{dlt.Pack, mise.Pack}
 	inProcess := []string{"cue", "betterleaks"}
 	tmp := t.TempDir()
 
@@ -162,7 +162,7 @@ func TestCLIBranchAndChangedScoping(t *testing.T) {
 }
 
 func TestCLIJSONOutputCheckAndPacks(t *testing.T) {
-	packs := []lint.Pack{dlt.New(), mise.New()}
+	packs := []lint.Pack{dlt.Pack, mise.Pack}
 	inProcess := []string{"cue", "betterleaks"}
 
 	tmp := t.TempDir()
@@ -310,7 +310,7 @@ func TestCLIBatchASTGrepInvocationsPerPack(t *testing.T) {
 	}
 	resetLog()
 	var out, errBuf bytes.Buffer
-	code := lint.Run(append([]string{"check", "--json"}, pyFiles...), []lint.Pack{python.New()}, []string{"cue", "betterleaks"}, engine.ScanSecrets, nil, &out, &errBuf)
+	code := lint.Run(append([]string{"check", "--json"}, pyFiles...), []lint.Pack{python.Pack}, []string{"cue", "betterleaks"}, engine.ScanSecrets, nil, &out, &errBuf)
 	if code != 1 {
 		t.Fatalf("expected exit 1 for 3 bad python files, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
@@ -338,7 +338,7 @@ func TestCLIBatchASTGrepInvocationsPerPack(t *testing.T) {
 	resetLog()
 	out.Reset()
 	errBuf.Reset()
-	code = lint.Run(append([]string{"check", "--json"}, repFiles...), []lint.Pack{report.New()}, []string{"cue", "betterleaks"}, engine.ScanSecrets, nil, &out, &errBuf)
+	code = lint.Run(append([]string{"check", "--json"}, repFiles...), []lint.Pack{report.Pack}, []string{"cue", "betterleaks"}, engine.ScanSecrets, nil, &out, &errBuf)
 	if code != 1 {
 		t.Fatalf("expected exit 1 for 3 bad report files, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
@@ -377,7 +377,7 @@ func TestCLIBatchASTGrepInvocationsPerPack(t *testing.T) {
 	resetLog()
 	out.Reset()
 	errBuf.Reset()
-	code = lint.Run(append([]string{"check", "--json"}, dltFiles...), []lint.Pack{dlt.New()}, []string{"cue", "betterleaks"}, engine.ScanSecrets, nil, &out, &errBuf)
+	code = lint.Run(append([]string{"check", "--json"}, dltFiles...), []lint.Pack{dlt.Pack}, []string{"cue", "betterleaks"}, engine.ScanSecrets, nil, &out, &errBuf)
 	if code != 1 {
 		t.Fatalf("expected exit 1 for dlt batch with dev_mode=True, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
@@ -404,7 +404,7 @@ func TestCLIBatchASTGrepInvocationsPerPack(t *testing.T) {
 }
 
 func TestCLIPyprojectDiffScoping(t *testing.T) {
-	packs := []lint.Pack{python.New()}
+	packs := []lint.Pack{python.Pack}
 	inProcess := []string{"cue", "betterleaks"}
 	tmp := t.TempDir()
 
@@ -472,8 +472,8 @@ func TestCLIPyprojectDiffScoping(t *testing.T) {
 
 func TestCLIAuditAutoDetectionAndSinglePassSecrets(t *testing.T) {
 	allPacks := []lint.Pack{
-		biome.New(), dbt.New(), dlt.New(), mise.New(),
-		openspec.New(), python.New(), report.New(), taskfile.New(),
+		biome.Pack, dbt.Pack, dlt.Pack, mise.Pack,
+		openspec.Pack, python.Pack, report.Pack, taskfile.New(),
 	}
 	run := func(args ...string) (int, string, string) {
 		t.Helper()
@@ -543,5 +543,101 @@ func TestCLIAuditAutoDetectionAndSinglePassSecrets(t *testing.T) {
 
 	if code, out, errStr = run("audit", "--no-secrets", "--json", multi); code != 1 || errStr != "" || strings.Contains(out, "secrets/") {
 		t.Fatalf("--no-secrets should omit secrets while keeping biome error: code=%d err=%q out=%s", code, errStr, out)
+	}
+}
+
+func TestDirectPackTargetsAndSecrets(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "notes.txt")
+	writeHookFile(t, file, "no framework markers")
+	for _, p := range []lint.Pack{biome.Pack, dbt.Pack, dlt.Pack, mise.Pack, openspec.Pack, python.Pack, report.Pack, taskfile.New()} {
+		t.Run(p.Name, func(t *testing.T) {
+			var calls []string
+			scan := func(path string, r *diag.Reporter) error {
+				calls = append(calls, path)
+				return nil
+			}
+			run := func(code int, args ...string) {
+				t.Helper()
+				calls = nil
+				var out, stderr bytes.Buffer
+				got := lint.Run(append([]string{p.Name, "--json"}, args...), []lint.Pack{p}, nil, scan, nil, &out, &stderr)
+				if got != code || (code == 2 && (out.Len() != 0 || stderr.Len() == 0)) || (code == 0 && (out.String() != "[]\n" || stderr.Len() != 0)) {
+					t.Fatalf("%v: want %d, got %d out=%q stderr=%q", args, code, got, out.String(), stderr.String())
+				}
+			}
+			run(2, filepath.Join(dir, "missing"))
+			run(0, file)
+			switch p.Name {
+			case "dbt", "dlt", "python", "report":
+				if len(calls) != 1 || calls[0] != file {
+					t.Fatalf("expected one scan of unrelated file, got %v", calls)
+				}
+				run(0, "--no-secrets", file)
+				if len(calls) != 0 {
+					t.Fatalf("unexpected scans: %v", calls)
+				}
+				run(2, file, dir)
+				if p.Name != "dlt" {
+					run(1, dir)
+					if len(calls) != 0 {
+						t.Fatalf("missing framework scanned secrets: %v", calls)
+					}
+				}
+			default:
+				if len(calls) != 0 {
+					t.Fatalf("unexpected scans: %v", calls)
+				}
+				run(2, "--no-secrets", file)
+				run(0, file, dir)
+			}
+		})
+	}
+}
+
+func TestCLIWithholdsPartialDiagnostics(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "profiles.yml")
+	writeHookFile(t, path, "demo:\n  outputs:\n    dev:\n      type: duckdb\n      path: /Users/alice/db.duckdb\n")
+	scan := func(path string, r *diag.Reporter) error {
+		if !r.HasErrors() {
+			t.Fatal("expected profile finding before scanner failure")
+		}
+		return fmt.Errorf("scan failed")
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"dbt", "--json", path}, "error: scan failed\n"},
+		{[]string{"audit", "--json", dir}, "error: (secrets): scan failed\n"},
+		{[]string{"check", "--json", "--secrets", path}, "error: (secrets): scan failed\n"},
+	} {
+		var out, stderr bytes.Buffer
+		code := lint.Run(tc.args, []lint.Pack{dbt.Pack}, nil, scan, nil, &out, &stderr)
+		if code != 2 || out.Len() != 0 || stderr.String() != tc.want {
+			t.Fatalf("%v: got %d out=%q stderr=%q", tc.args, code, out.String(), stderr.String())
+		}
+	}
+}
+
+func TestDoctorSelectionAndToolPriority(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	packs := []lint.Pack{dlt.Pack, python.Pack, {Name: "other", Tools: []lint.ToolCheck{{Name: "ast-grep", Optional: true, InstallHint: "second"}}}}
+	var out, stderr bytes.Buffer
+	run := func(names ...string) int {
+		out.Reset()
+		stderr.Reset()
+		return lint.Run(append([]string{"doctor"}, names...), packs, []string{"cue"}, nil, nil, &out, &stderr)
+	}
+	if code := run("dlt", "missing"); code != 2 || out.Len() != 0 || stderr.String() != "error: unknown pack \"missing\"\n" {
+		t.Fatalf("unknown selection: %d %q %q", code, out.String(), stderr.String())
+	}
+	want := "cue          OK (in-process)\nast-grep     MISSING — install: mise use -g ast-grep\nduckdb       MISSING (optional) — install: mise use -g duckdb\n"
+	if code := run("dlt", "dlt", "python", "other"); code != 2 || out.String() != want || stderr.Len() != 0 {
+		t.Fatalf("repeated selections: %d %q %q", code, out.String(), stderr.String())
+	}
+	if code := run("other", "python"); code != 0 || !strings.Contains(out.String(), "MISSING (optional) — install: second") {
+		t.Fatalf("first declaration: %d %q %q", code, out.String(), stderr.String())
 	}
 }

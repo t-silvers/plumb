@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/t-silvers/plumb/internal/diag"
+	"github.com/t-silvers/plumb/internal/lint"
 	"github.com/t-silvers/plumb/internal/packs/mise"
 )
 
@@ -54,15 +55,15 @@ func TestMiseHostPathsAndLocalIgnore(t *testing.T) {
 	writeFile(t, filepath.Join(tmp, "mise.toml"), "[env]\n_ = { python = { venv = { path = \".venv\" } } }\nDEV_MODE = 0\nDATA = \"/Volumes/ExternalDisk/x\"\n")
 	local := writeFile(t, filepath.Join(tmp, "mise.local.toml"), "[vars]\ndata_dir = \"/Volumes/ExternalDisk/ok\"\n")
 
-	pack := mise.New()
+	pack := mise.Pack
 	r := diag.NewReporter()
-	err := pack.CheckFile(local, r)
+	err := pack.CheckFiles([]string{local}, lint.DiffContext{}, r)
 	if err != nil || r.HasErrors() || len(r.Diagnostics()) > 0 {
 		t.Fatalf("mise.local.toml should be ignored: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
 
 	r = diag.NewReporter()
-	err = pack.Run([]string{tmp}, r, nil)
+	err = pack.RunTargets([]string{tmp}, lint.DirOptions{}, r)
 	if err != nil || !r.HasErrors() || !strings.Contains(r.String(), "/Volumes/ExternalDisk/x") || !hasRule(r, "mise/portable-path") {
 		t.Fatalf("expected host path finding: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
@@ -70,7 +71,7 @@ func TestMiseHostPathsAndLocalIgnore(t *testing.T) {
 
 	// Single-file `plumb mise mise.local.toml` skips local override consistently with CheckFile.
 	r = diag.NewReporter()
-	if err := pack.Run([]string{local}, r, nil); err != nil || r.HasErrors() || len(r.Diagnostics()) > 0 {
+	if err := pack.RunTargets([]string{local}, lint.DirOptions{}, r); err != nil || r.HasErrors() || len(r.Diagnostics()) > 0 {
 		t.Fatalf("single-file mise.local.toml should be skipped: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
 
@@ -79,7 +80,7 @@ func TestMiseHostPathsAndLocalIgnore(t *testing.T) {
 	writeFile(t, filepath.Join(cleanRepo, "mise.toml"), "[vars]\ndata_dir = \"{{ config_root }}/data\"\n")
 	writeFile(t, filepath.Join(cleanRepo, "apm_modules", "third-party", "mise.toml"), "[env]\nBAD = \"/Users/upstream/x\"\n")
 	r = diag.NewReporter()
-	if err := pack.Run([]string{cleanRepo}, r, nil); err != nil || r.HasErrors() {
+	if err := pack.RunTargets([]string{cleanRepo}, lint.DirOptions{}, r); err != nil || r.HasErrors() {
 		t.Fatalf("apm_modules/ should be skipped during mise walk: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
 }
@@ -105,9 +106,9 @@ DATA_DIR = "{{ vars.data_dir }}"
 GOTOOLCHAIN = "local"
 `)
 
-	pack := mise.New()
+	pack := mise.Pack
 	r := diag.NewReporter()
-	err := pack.Run([]string{tmp}, r, nil)
+	err := pack.RunTargets([]string{tmp}, lint.DirOptions{}, r)
 	if err != nil || r.HasErrors() {
 		t.Fatalf("expected clean root mise.toml: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
@@ -131,7 +132,7 @@ DLT_DATA_DIR = "{{ env.DATA_DIR }}"
 `)
 
 	r = diag.NewReporter()
-	err = pack.Run([]string{tmp}, r, nil)
+	err = pack.RunTargets([]string{tmp}, lint.DirOptions{}, r)
 	if err != nil || !r.HasErrors() {
 		t.Fatalf("expected nested mise.toml findings: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
@@ -161,7 +162,7 @@ BASE = "{{ config_root }}"
 COMBO = "/Users/alice/{{ env.BASE }}"
 `)
 	r = diag.NewReporter()
-	if err := pack.CheckFile(collision, r); err != nil || !r.HasErrors() {
+	if err := pack.CheckFiles([]string{collision}, lint.DiffContext{}, r); err != nil || !r.HasErrors() {
 		t.Fatalf("expected multi-constraint collision findings: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
 	assertRulesAndHints(t, r)
@@ -172,7 +173,7 @@ COMBO = "/Users/alice/{{ env.BASE }}"
 	// Table-only CUE error still prints the failing file path, rule ID, and hint.
 	pipxOnly := writeFile(t, filepath.Join(t.TempDir(), "mise.toml"), "[settings.pipx]\nuvx = true\n")
 	r = diag.NewReporter()
-	err = pack.CheckFile(pipxOnly, r)
+	err = pack.CheckFiles([]string{pipxOnly}, lint.DiffContext{}, r)
 	if err != nil || !r.HasErrors() || !strings.Contains(r.String(), pipxOnly) || !hasRule(r, "mise/deprecated-settings-pipx") {
 		t.Fatalf("expected failing file path %q and rule in CUE output: hasErr=%v err=%v out=%q", pipxOnly, r.HasErrors(), err, r.String())
 	}
@@ -182,7 +183,7 @@ COMBO = "/Users/alice/{{ env.BASE }}"
 	// and zero generic mise/config-schema header fallbacks.
 	uvBool := writeFile(t, filepath.Join(t.TempDir(), "mise.toml"), "[settings.python]\nuv_venv_auto = true\n")
 	r = diag.NewReporter()
-	err = pack.CheckFile(uvBool, r)
+	err = pack.CheckFiles([]string{uvBool}, lint.DiffContext{}, r)
 	if err != nil || len(r.Diagnostics()) != 1 || r.Diagnostics()[0].RuleID != "mise/uv-venv-auto-string" || r.Diagnostics()[0].Line != 2 {
 		t.Fatalf("expected single line-2 mise/uv-venv-auto-string diagnostic, got err=%v diags=%+v", err, r.Diagnostics())
 	}
@@ -205,9 +206,9 @@ func TestMiseLocalGitignoreGuard(t *testing.T) {
 	writeFile(t, filepath.Join(missing, "mise.toml"), "[vars]\ndata_dir = \"{{ config_root }}/data\"\n")
 	writeFile(t, filepath.Join(missing, ".gitignore"), ".venv/\n")
 
-	pack := mise.New()
+	pack := mise.Pack
 	r := diag.NewReporter()
-	err := pack.Run([]string{missing}, r, nil)
+	err := pack.RunTargets([]string{missing}, lint.DirOptions{}, r)
 	if err != nil || !r.HasErrors() || !hasRule(r, "mise/local-gitignore") {
 		t.Fatalf("expected missing local ignore finding: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
@@ -224,7 +225,7 @@ func TestMiseLocalGitignoreGuard(t *testing.T) {
 	writeFile(t, filepath.Join(partial, "mise.toml"), "[vars]\ndata_dir = \"{{ config_root }}/data\"\n")
 	writeFile(t, filepath.Join(partial, ".gitignore"), "mise.local.toml\nmise.dev.local.toml\n")
 	r = diag.NewReporter()
-	err = pack.Run([]string{partial}, r, nil)
+	err = pack.RunTargets([]string{partial}, lint.DirOptions{}, r)
 	if err != nil || !r.HasErrors() || !hasRule(r, "mise/local-gitignore") {
 		t.Fatalf("expected missing prod/inspect local ignore finding: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
@@ -239,7 +240,7 @@ func TestMiseLocalGitignoreGuard(t *testing.T) {
 	writeFile(t, filepath.Join(ok, "mise.toml"), "[vars]\ndata_dir = \"{{ config_root }}/data\"\n")
 	writeFile(t, filepath.Join(ok, ".gitignore"), ".venv/\nmise.local.toml\nmise.*.local.toml\n")
 	r = diag.NewReporter()
-	err = pack.Run([]string{ok}, r, nil)
+	err = pack.RunTargets([]string{ok}, lint.DirOptions{}, r)
 	if err != nil || r.HasErrors() || len(r.Diagnostics()) > 0 {
 		t.Fatalf("expected clean .gitignore: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
@@ -251,7 +252,7 @@ func TestMiseLocalGitignoreGuard(t *testing.T) {
 	writeFile(t, filepath.Join(anchored, "subpkg", "mise.toml"), "[vars]\ndata_dir = \"{{ config_root }}/data\"\n")
 	writeFile(t, filepath.Join(anchored, ".gitignore"), "/mise.local.toml\n/mise.*.local.toml\n")
 	r = diag.NewReporter()
-	err = pack.Run([]string{anchored}, r, nil)
+	err = pack.RunTargets([]string{anchored}, lint.DirOptions{}, r)
 	if err != nil || !r.HasErrors() || !strings.Contains(r.String(), "subpkg") {
 		t.Fatalf("expected subpkg missing ignore finding under anchored root rules: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
@@ -262,7 +263,7 @@ func TestMiseLocalGitignoreGuard(t *testing.T) {
 	writeFile(t, filepath.Join(subOnly, "subpkg", "mise.toml"), "[vars]\ndata_dir = \"{{ config_root }}/data\"\n")
 	writeFile(t, filepath.Join(subOnly, "subpkg", ".gitignore"), "mise.local.toml\nmise.*.local.toml\n")
 	r = diag.NewReporter()
-	err = pack.Run([]string{subOnly}, r, nil)
+	err = pack.RunTargets([]string{subOnly}, lint.DirOptions{}, r)
 	if err != nil || r.HasErrors() || len(r.Diagnostics()) > 0 {
 		t.Fatalf("subpkg-local .gitignore should satisfy subpkg/mise.toml: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}

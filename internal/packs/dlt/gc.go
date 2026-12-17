@@ -46,11 +46,10 @@ func checkPipelineDirs(pipelinesDir string, r *diag.Reporter) error {
 			stageDir := filepath.Join(pipelineDir, "load", stage)
 			if n, _ := countFiles(stageDir); n > 0 {
 				r.Emit(diag.Diagnostic{
-					Path:     stageDir,
-					RuleID:   "dlt/gc-pending-load",
-					Severity: diag.SeverityError,
-					Message:  fmt.Sprintf("pending load package(s) stuck in %s/load/%s", name, stage),
-					Hint:     "Inspect failed or interrupted dlt load packages, re-run the pipeline, or clear stale local scratch state.",
+					Path:    stageDir,
+					RuleID:  "dlt/gc-pending-load",
+					Message: fmt.Sprintf("pending load package(s) stuck in %s/load/%s", name, stage),
+					Hint:    "Inspect failed or interrupted dlt load packages, re-run the pipeline, or clear stale local scratch state.",
 				})
 			}
 		}
@@ -66,22 +65,20 @@ func checkPipelineDirs(pipelinesDir string, r *diag.Reporter) error {
 		}
 		if completedCount > 0 {
 			r.Emit(diag.Diagnostic{
-				Path:     loadedDir,
-				RuleID:   "dlt/gc-retained-payloads",
-				Severity: diag.SeverityError,
-				Message:  fmt.Sprintf("retained payloads in %s/load/loaded (%d file(s), %s)", name, completedCount, fmtBytes(completedBytes)),
-				Hint:     "Ensure [load] delete_completed_jobs = true in .dlt/config.toml and clean up stale files under load/loaded/*/completed_jobs.",
+				Path:    loadedDir,
+				RuleID:  "dlt/gc-retained-payloads",
+				Message: fmt.Sprintf("retained payloads in %s/load/loaded (%d file(s), %s)", name, completedCount, fmtBytes(completedBytes)),
+				Hint:    "Ensure [load] delete_completed_jobs = true in .dlt/config.toml and clean up stale files under load/loaded/*/completed_jobs.",
 			})
 		}
 
 		extractedDir := filepath.Join(pipelineDir, "normalize", "extracted")
 		if n, total := countFiles(extractedDir); n > 0 {
 			r.Emit(diag.Diagnostic{
-				Path:     extractedDir,
-				RuleID:   "dlt/gc-orphaned-extracted",
-				Severity: diag.SeverityError,
-				Message:  fmt.Sprintf("orphaned files in %s/normalize/extracted (%d file(s), %s)", name, n, fmtBytes(total)),
-				Hint:     "Remove orphaned files under normalize/extracted or re-run pipeline normalization cleanly.",
+				Path:    extractedDir,
+				RuleID:  "dlt/gc-orphaned-extracted",
+				Message: fmt.Sprintf("orphaned files in %s/normalize/extracted (%d file(s), %s)", name, n, fmtBytes(total)),
+				Hint:    "Remove orphaned files under normalize/extracted or re-run pipeline normalization cleanly.",
 			})
 		}
 	}
@@ -132,11 +129,10 @@ func checkDuckDBDevSchemas(dbPath string, r *diag.Reporter) error {
 		sample += "..."
 	}
 	r.Emit(diag.Diagnostic{
-		Path:     dbPath,
-		RuleID:   "dlt/duckdb-dev-schemas",
-		Severity: diag.SeverityError,
-		Message:  fmt.Sprintf("%d timestamped dev_mode schemas in DuckDB (%s)", len(devSchemas), sample),
-		Hint:     "Drop accumulated timestamped dev_mode schemas and use PIPELINES__<NAME>__REFRESH = 'drop_sources' in mise.dev.toml instead of dev_mode=True.",
+		Path:    dbPath,
+		RuleID:  "dlt/duckdb-dev-schemas",
+		Message: fmt.Sprintf("%d timestamped dev_mode schemas in DuckDB (%s)", len(devSchemas), sample),
+		Hint:    "Drop accumulated timestamped dev_mode schemas and use PIPELINES__<NAME>__REFRESH = 'drop_sources' in mise.dev.toml instead of dev_mode=True.",
 	})
 	return nil
 }

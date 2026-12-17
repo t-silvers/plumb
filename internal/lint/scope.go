@@ -39,12 +39,8 @@ func branchFiles(baseRef string) ([]string, DiffContext, error) {
 	return files, DiffContext{RepoRoot: top, BaseRef: base}, nil
 }
 
-// changedFiles returns uncommitted tracked modifications plus untracked non-ignored files in cwd.
-func changedFiles() ([]string, DiffContext, error) {
-	return changedFilesIn("")
-}
-
 // changedFilesIn returns uncommitted tracked modifications plus untracked non-ignored files in dir.
+// An empty dir uses the process working directory.
 func changedFilesIn(dir string) ([]string, DiffContext, error) {
 	top, err := gitTopLevel(dir)
 	if err != nil {

@@ -5,6 +5,7 @@ go 1.27.3
 require (
 	cuelang.org/go v0.18.0
 	github.com/betterleaks/betterleaks/v2 v2.0.0-rc.18
+	github.com/tidwall/jsonc v0.3.4
 	go.yaml.in/yaml/v3 v3.0.6
 	mvdan.cc/sh/v3 v3.15.0
 )

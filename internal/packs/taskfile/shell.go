@@ -24,21 +24,14 @@ func hasNegatedPipeline(f *syntax.File) (bool, int) {
 	if f == nil {
 		return false, 0
 	}
-	var found bool
-	var line int
-	syntax.Walk(f, func(n syntax.Node) bool {
-		if found || n == nil {
-			return false
-		}
+	for n := range syntax.Preorder(f) {
 		if stmt, ok := n.(*syntax.Stmt); ok && stmt.Negated {
 			if bin, ok := stmt.Cmd.(*syntax.BinaryCmd); ok && (bin.Op == syntax.Pipe || bin.Op == syntax.PipeAll) {
-				found, line = true, int(bin.OpPos.Line())-1
-				return false
+				return true, int(bin.OpPos.Line()) - 1
 			}
 		}
-		return true
-	})
-	return found, line
+	}
+	return false, 0
 }
 
 // hasShellPipeline reports whether f contains any shell pipe (`|` or `|&`).
@@ -46,18 +39,12 @@ func hasShellPipeline(f *syntax.File) bool {
 	if f == nil {
 		return false
 	}
-	found := false
-	syntax.Walk(f, func(n syntax.Node) bool {
-		if found || n == nil {
-			return false
-		}
+	for n := range syntax.Preorder(f) {
 		if bin, ok := n.(*syntax.BinaryCmd); ok && (bin.Op == syntax.Pipe || bin.Op == syntax.PipeAll) {
-			found = true
-			return false
+			return true
 		}
-		return true
-	})
-	return found
+	}
+	return false
 }
 
 // findRedundantDevNull inspects f for redundant `/dev/null` output redirections in

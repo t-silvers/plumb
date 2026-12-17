@@ -2,9 +2,7 @@ package report
 
 import (
 	"embed"
-	"flag"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -34,45 +32,18 @@ var (
 	taskfileNotebooksRules = engine.NewCUESchema("report-taskfile-notebooks.cue", taskfileNotebooksCUE)
 )
 
-type Pack struct{}
-
-func New() Pack { return Pack{} }
-
-func (Pack) Name() string { return "report" }
-func (Pack) Summary() string {
-	return "Check Quarto/TinyTeX report toolchains, Taskfile wiring, Marimo notebooks, and freeze-locks"
-}
-
-func (Pack) Tools() []lint.ToolCheck {
-	return []lint.ToolCheck{
+var Pack = lint.Pack{
+	Name:    "report",
+	Summary: "Check Quarto/TinyTeX report toolchains, Taskfile wiring, Marimo notebooks, and freeze-locks",
+	Secrets: true,
+	Tools: []lint.ToolCheck{
 		{Name: "ast-grep", VersionArg: "--version", InstallHint: "mise use -g ast-grep"},
-	}
+	},
+	CheckDir:   checkDir,
+	CheckFiles: checkFiles,
 }
 
-var (
-	_ lint.BatchPack = Pack{}
-	_ lint.AuditPack = Pack{}
-)
-
-func (Pack) AuditDir(dir string, r *diag.Reporter) (bool, error) {
-	absTarget, err := filepath.Abs(dir)
-	if err != nil {
-		return false, err
-	}
-	if !isReportDir(absTarget) {
-		return false, nil
-	}
-	if err := auditReportDir(dir, absTarget, r, true); err != nil {
-		return true, err
-	}
-	return true, nil
-}
-
-func (Pack) CheckFile(path string, r *diag.Reporter) error {
-	return (Pack{}).CheckFiles([]string{path}, r)
-}
-
-func (Pack) CheckFiles(paths []string, r *diag.Reporter) error {
+func checkFiles(paths []string, _ lint.DiffContext, r *diag.Reporter) error {
 	var pyFiles []string
 	for _, path := range paths {
 		abs, err := filepath.Abs(path)
@@ -87,7 +58,7 @@ func (Pack) CheckFiles(paths []string, r *diag.Reporter) error {
 		dir := filepath.Dir(abs)
 		switch {
 		case dir == root && base == "mise.toml":
-			if dirExists(filepath.Join(root, "paper")) {
+			if engine.DirExists(filepath.Join(root, "paper")) {
 				if err := miseRules.Validate(path, r); err != nil {
 					return err
 				}
@@ -105,121 +76,78 @@ func (Pack) CheckFiles(paths []string, r *diag.Reporter) error {
 			pyFiles = append(pyFiles, path)
 		}
 	}
-	if len(pyFiles) > 0 {
-		return engine.RunASTGrep(astRules, r, pyFiles...)
-	}
-	return nil
+	return engine.RunASTGrep(astRules, r, pyFiles...)
 }
 
-func (Pack) Run(args []string, r *diag.Reporter, errOut io.Writer) error {
-	flags := flag.NewFlagSet("plumb report", flag.ContinueOnError)
-	noSecrets := flags.Bool("no-secrets", false, "skip Betterleaks secret scan")
-	if err := lint.ParseFlags(flags, args, errOut); err != nil {
-		return err
-	}
-	if flags.NArg() > 1 {
-		return fmt.Errorf("expected at most one target path (pass flags before the path): %v", flags.Args())
-	}
-
-	target := "."
-	if flags.NArg() == 1 {
-		target = flags.Arg(0)
-	}
-	info, err := os.Stat(target)
-	if err != nil {
-		return fmt.Errorf("path not found: %s", target)
-	}
-	if !info.IsDir() {
-		if err := (Pack{}).CheckFile(target, r); err != nil {
-			return err
-		}
-		if !*noSecrets {
-			if err := engine.ScanSecrets(target, r); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
+func checkDir(target string, opts lint.DirOptions, r *diag.Reporter) error {
 	absTarget, err := filepath.Abs(target)
 	if err != nil {
 		return err
 	}
 	if !isReportDir(absTarget) {
+		if opts.Audit {
+			return nil
+		}
 		r.Emit(diag.Diagnostic{
-			Path:     target,
-			RuleID:   "report/not-report-project",
-			Severity: diag.SeverityError,
-			Message:  "not a report project (expected paper/ or notebooks/ directory)",
-			Hint:     "Run 'plumb report' against a directory containing a paper/ or notebooks/ directory.",
+			Path:    target,
+			RuleID:  "report/not-report-project",
+			Message: "not a report project (expected paper/ or notebooks/ directory)",
+			Hint:    "Run 'plumb report' against a directory containing a paper/ or notebooks/ directory.",
 		})
 		return nil
 	}
 
-	if err := auditReportDir(target, absTarget, r, false); err != nil {
+	if err := auditReportDir(target, absTarget, r, opts.Audit); err != nil {
 		return err
 	}
 
-	if !*noSecrets {
-		if err := engine.ScanSecrets(target, r); err != nil {
-			return err
-		}
+	if opts.ScanSecrets != nil {
+		return opts.ScanSecrets(target, r)
 	}
 	return nil
 }
 
 func auditReportDir(target, absTarget string, r *diag.Reporter, skipASTWithoutPy bool) error {
-	if dirExists(filepath.Join(absTarget, "paper")) {
+	if engine.DirExists(filepath.Join(absTarget, "paper")) {
 		misePath := filepath.Join(absTarget, "mise.toml")
-		if fileExists(misePath) {
+		if engine.FileExists(misePath) {
 			if err := miseRules.Validate(misePath, r); err != nil {
 				return err
 			}
 		} else {
 			r.Emit(diag.Diagnostic{
-				Path:     target,
-				RuleID:   "report/missing-mise",
-				Severity: diag.SeverityError,
-				Message:  "missing mise.toml",
-				Hint:     "Create mise.toml pinning '\"github:quarto-dev/quarto-cli\"' and 'tinytex' under [tools].",
+				Path:    target,
+				RuleID:  "report/missing-mise",
+				Message: "missing mise.toml",
+				Hint:    "Create mise.toml pinning '\"github:quarto-dev/quarto-cli\"' and 'tinytex' under [tools].",
 			})
 		}
 	}
 
 	taskfilePath := filepath.Join(absTarget, "Taskfile.yml")
-	if fileExists(taskfilePath) {
+	if engine.FileExists(taskfilePath) {
 		if err := validateTaskfile(absTarget, taskfilePath, r); err != nil {
 			return err
 		}
 	} else {
 		r.Emit(diag.Diagnostic{
-			Path:     target,
-			RuleID:   "report/missing-taskfile",
-			Severity: diag.SeverityError,
-			Message:  "missing Taskfile.yml",
-			Hint:     "Create Taskfile.yml wiring Quarto rendering ('quarto render') and/or Marimo notebook checks ('marimo check').",
+			Path:    target,
+			RuleID:  "report/missing-taskfile",
+			Message: "missing Taskfile.yml",
+			Hint:    "Create Taskfile.yml wiring Quarto rendering ('quarto render') and/or Marimo notebook checks ('marimo check').",
 		})
 	}
 
 	rootVignette := filepath.Join(absTarget, "vignette.py")
-	if fileExists(rootVignette) {
+	if engine.FileExists(rootVignette) {
 		if err := checkMarimoImports(rootVignette, r); err != nil {
 			return err
 		}
 	}
 
 	nbDir := filepath.Join(absTarget, "notebooks")
-	if dirExists(nbDir) {
-		err := filepath.WalkDir(nbDir, func(p string, d fs.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				return walkErr
-			}
-			if d.IsDir() {
-				if p != nbDir && (strings.HasPrefix(d.Name(), ".") || engine.IsSkippedDir(d.Name())) {
-					return filepath.SkipDir
-				}
-				return nil
-			}
+	if engine.DirExists(nbDir) {
+		err := engine.WalkFiles(nbDir, engine.HiddenOrGenerated, func(p string, d fs.DirEntry) error {
 			if filepath.Ext(d.Name()) == ".py" {
 				return checkMarimoImports(p, r)
 			}
@@ -231,13 +159,12 @@ func auditReportDir(target, absTarget string, r *diag.Reporter, skipASTWithoutPy
 	}
 
 	if !skipASTWithoutPy || hasAnyPy(absTarget) {
-		if err := engine.RunASTGrep(astRules, r, target); err != nil {
-			return err
-		}
+		return engine.RunASTGrep(astRules, r, target)
 	}
 	return nil
 }
 
+// Presence probes tolerate unreadable entries and stop at the first Python file.
 func hasAnyPy(root string) bool {
 	found := false
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
@@ -245,7 +172,7 @@ func hasAnyPy(root string) bool {
 			return nil
 		}
 		if d.IsDir() {
-			if p != root && (strings.HasPrefix(d.Name(), ".") || engine.IsSkippedDir(d.Name())) {
+			if p != root && engine.HiddenOrGenerated(d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -260,15 +187,14 @@ func hasAnyPy(root string) bool {
 }
 
 func validateTaskfile(root, taskfilePath string, r *diag.Reporter) error {
-	if dirExists(filepath.Join(root, "paper")) {
+	if engine.DirExists(filepath.Join(root, "paper")) {
 		if err := taskfileRules.Validate(taskfilePath, r); err != nil {
 			return err
 		}
 	}
-	if hasNotebookPy(filepath.Join(root, "notebooks")) || fileExists(filepath.Join(root, "vignette.py")) {
-		if err := taskfileNotebooksRules.Validate(taskfilePath, r); err != nil {
-			return err
-		}
+	nbDir := filepath.Join(root, "notebooks")
+	if (engine.DirExists(nbDir) && hasAnyPy(nbDir)) || engine.FileExists(filepath.Join(root, "vignette.py")) {
+		return taskfileNotebooksRules.Validate(taskfilePath, r)
 	}
 	return nil
 }
@@ -300,12 +226,11 @@ func checkMarimoImports(path string, r *diag.Reporter) error {
 		line = topLevel[1]
 	}
 	r.Emit(diag.Diagnostic{
-		Path:     path,
-		Line:     line,
-		RuleID:   "report/marimo-duplicate-import",
-		Severity: diag.SeverityError,
-		Message:  fmt.Sprintf("duplicate 'import marimo' (found %d top-level and %d cell imports)", len(topLevel), len(inCell)),
-		Hint:     "Keep one top-level 'import marimo' and at most one cell-level 'import marimo as mo' per notebook.",
+		Path:    path,
+		Line:    line,
+		RuleID:  "report/marimo-duplicate-import",
+		Message: fmt.Sprintf("duplicate 'import marimo' (found %d top-level and %d cell imports)", len(topLevel), len(inCell)),
+		Hint:    "Keep one top-level 'import marimo' and at most one cell-level 'import marimo as mo' per notebook.",
 	})
 	return nil
 }
@@ -335,7 +260,7 @@ func findReportRoot(start string) string {
 }
 
 func isReportDir(dir string) bool {
-	return dirExists(filepath.Join(dir, "paper")) || dirExists(filepath.Join(dir, "notebooks"))
+	return engine.DirExists(filepath.Join(dir, "paper")) || engine.DirExists(filepath.Join(dir, "notebooks"))
 }
 
 func isUnderDir(path, root string) bool {
@@ -344,38 +269,4 @@ func isUnderDir(path, root string) bool {
 		return false
 	}
 	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
-}
-
-func hasNotebookPy(nbDir string) bool {
-	if !dirExists(nbDir) {
-		return false
-	}
-	found := false
-	_ = filepath.WalkDir(nbDir, func(p string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
-		}
-		if d.IsDir() {
-			if p != nbDir && (strings.HasPrefix(d.Name(), ".") || engine.IsSkippedDir(d.Name())) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if filepath.Ext(d.Name()) == ".py" {
-			found = true
-			return fs.SkipAll
-		}
-		return nil
-	})
-	return found
-}
-
-func dirExists(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.IsDir()
-}
-
-func fileExists(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && !info.IsDir()
 }

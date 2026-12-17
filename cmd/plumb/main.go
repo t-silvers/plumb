@@ -35,13 +35,13 @@ func main() {
 		return
 	}
 	packs := []lint.Pack{
-		biome.New(),
-		dbt.New(),
-		dlt.New(),
-		mise.New(),
-		openspec.New(),
-		python.New(),
-		report.New(),
+		biome.Pack,
+		dbt.Pack,
+		dlt.Pack,
+		mise.Pack,
+		openspec.Pack,
+		python.Pack,
+		report.Pack,
 		taskfile.New(),
 	}
 	inProcess := []string{"cue", "betterleaks"}

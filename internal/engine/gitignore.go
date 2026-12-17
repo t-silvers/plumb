@@ -28,14 +28,10 @@ func IsWithinDir(path, root string) bool {
 	return err == nil && filepath.IsLocal(rel)
 }
 
-// IsSkippedDir reports non-dot vendored or generated directories that pack walkers
-// should skip so third-party packages and build outputs never cause false positives.
-func IsSkippedDir(name string) bool {
-	switch name {
-	case "apm_modules", "node_modules", "vendor", "dist", "build", "__pycache__":
-		return true
-	}
-	return false
+// IsOpenSpecGitignored tests the project config against committed ignore rules.
+func IsOpenSpecGitignored(dir string) bool {
+	missing, checked := CheckGitignored(dir, []string{"openspec/config.yaml"})
+	return checked && len(missing) == 0
 }
 
 // CheckGitignored verifies that each probe path is ignored by a committed repo

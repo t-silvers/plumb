@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/t-silvers/plumb/internal/diag"
 	"github.com/t-silvers/plumb/internal/engine"
 	"github.com/t-silvers/plumb/internal/lint"
 	"github.com/t-silvers/plumb/internal/packs/dlt"
@@ -50,6 +51,10 @@ func runStopHook(t *testing.T, packs []lint.Pack, harness, payload string) (int,
 
 func initHookRepo(t *testing.T) string {
 	t.Helper()
+	// A parent agent or Task process may itself be suppressing recursive hooks.
+	t.Setenv("PLUMB_SKIP_STOP_HOOK", "")
+	t.Setenv("PLUMB_SKIP_FAST_GATE", "")
+	t.Setenv("PLUMB_FAST_GATE_TIMEOUT", "")
 	tmp := t.TempDir()
 	gitRun(t, tmp, "init", "-q", "-b", "main")
 	gitRun(t, tmp, "config", "user.email", "test@example.com")
@@ -61,7 +66,7 @@ func initHookRepo(t *testing.T) string {
 }
 
 func TestHookStopCodexAndAntigravity(t *testing.T) {
-	packs := []lint.Pack{dlt.New(), mise.New()}
+	packs := []lint.Pack{dlt.Pack, mise.Pack}
 	repo := initHookRepo(t)
 	run := func(harness, payload string) (int, map[string]any, string) {
 		t.Helper()
@@ -133,7 +138,7 @@ func TestHookStopCodexAndAntigravity(t *testing.T) {
 }
 
 func TestHookStopExcludesAdvisoriesAloneAndWithErrors(t *testing.T) {
-	packs := []lint.Pack{dlt.New(), mise.New()}
+	packs := []lint.Pack{dlt.Pack, mise.Pack}
 	repo := initHookRepo(t)
 
 	writeHookFile(t, filepath.Join(repo, ".dlt", "config.toml"), "[runtime]\ndlthub_telemetry = false\n[load]\ndelete_completed_jobs = true\n[pipelines.promote]\ndestination_type = 'duckdb'\ndataset_name = 'mart'\n")
@@ -178,7 +183,7 @@ func TestHookStopExcludesAdvisoriesAloneAndWithErrors(t *testing.T) {
 }
 
 func TestHookStopSkipsPureDBTPyproject(t *testing.T) {
-	packs := []lint.Pack{python.New(), mise.New()}
+	packs := []lint.Pack{python.Pack, mise.Pack}
 	repo := initHookRepo(t)
 
 	writeHookFile(t, filepath.Join(repo, "dbt_project.yml"), "name: warehouse\nversion: '1.0.0'\n")
@@ -196,7 +201,7 @@ func TestHookStopSkipsPureDBTPyproject(t *testing.T) {
 }
 
 func TestHookStopPyprojectDiffScoping(t *testing.T) {
-	packs := []lint.Pack{python.New(), mise.New()}
+	packs := []lint.Pack{python.Pack, mise.Pack}
 	repo := initHookRepo(t)
 	stop := func(dir string) (map[string]any, string) {
 		t.Helper()
@@ -269,7 +274,7 @@ func installFakeTask(t *testing.T, scriptBody string) string {
 // TestHookStopFastGate covers the real subprocess/OS boundaries of check:fast
 // (pure YAML discovery and ANSI/size capping are unit-tested in fastgate_test.go).
 func TestHookStopFastGate(t *testing.T) {
-	packs := []lint.Pack{mise.New()}
+	packs := []lint.Pack{mise.Pack}
 	const fastTaskfile = "version: '3'\ntasks:\n  check:fast:\n    desc: Fast checks\n    cmds:\n      - echo ok\n"
 
 	t.Run("standalone-and-combined-with-deduped-plumb-and-env", func(t *testing.T) {
@@ -363,4 +368,47 @@ func TestHookStopFastGate(t *testing.T) {
 			t.Fatalf("missing task should fail open with warning and keep plumb errors: code=%d resp=%v err=%q", code, resp, errStr)
 		}
 	})
+}
+
+func TestStopInputAndBypass(t *testing.T) {
+	repo := initHookRepo(t)
+	writeHookFile(t, filepath.Join(repo, "mise.toml"), "[env]\nBAD = \"/Users/alice/bad\"\n")
+	t.Chdir(repo)
+	packs := []lint.Pack{mise.Pack}
+	for _, tc := range []struct{ skip, input, decision, warning string }{
+		{"", " \t\n", "block", ""},
+		{"", "{} {}", "", "invalid hook JSON"},
+		{"", "{", "", "invalid hook JSON"},
+		{" TrUe ", "{", "", ""},
+		{"yes", "{}", "block", ""},
+		{"t", "{}", "block", ""},
+		{"", `{"cwd":"` + repo + `","workspacePaths":["/missing"],"terminationReason":"USER_CANCELED"}`, "block", ""},
+	} {
+		t.Setenv("PLUMB_SKIP_STOP_HOOK", tc.skip)
+		code, resp, stderr := runStopHook(t, packs, "claude", tc.input)
+		decision, _ := resp["decision"].(string)
+		if code != 0 || decision != tc.decision || (decision == "" && len(resp) != 0) || (tc.warning == "" && stderr != "") || !strings.Contains(stderr, tc.warning) {
+			t.Fatalf("%+v: %d %v %q", tc, code, resp, stderr)
+		}
+	}
+	t.Setenv("PLUMB_SKIP_STOP_HOOK", "1")
+	in := strings.NewReader("unconsumed")
+	var out, stderr bytes.Buffer
+	code := lint.Run([]string{"hook", "stop", "--harness", "codex"}, packs, nil, nil, in, &out, &stderr)
+	if code != 0 || in.Len() != len("unconsumed") || out.String() != "{}\n" || stderr.Len() != 0 {
+		t.Fatalf("bypass read input or changed output: %d %d %q %q", code, in.Len(), out.String(), stderr.String())
+	}
+}
+
+func TestStopRetainsFindingsAndGateAfterOperationalError(t *testing.T) {
+	repo := initHookRepo(t)
+	writeHookFile(t, filepath.Join(repo, "Taskfile.yml"), "tasks: {check:fast: echo ok}\n")
+	writeHookFile(t, filepath.Join(repo, "mise.toml"), "[env]\nBAD = \"/Users/alice/bad\"\n")
+	installFakeTask(t, "echo gate-output; exit 1")
+	scan := func(string, *diag.Reporter) error { return fmt.Errorf("scanner unavailable") }
+	var out, stderr bytes.Buffer
+	code := lint.Run([]string{"hook", "stop", "--harness", "codex"}, []lint.Pack{mise.Pack}, nil, scan, strings.NewReader(`{"cwd":"`+repo+`"}`), &out, &stderr)
+	if code != 0 || !strings.Contains(stderr.String(), "warning: plumb hook skipped ((secrets): scanner unavailable)") || !strings.Contains(out.String(), "[mise/portable-path]") || !strings.Contains(out.String(), "gate-output") {
+		t.Fatalf("partial findings and gate: %d %q %q", code, out.String(), stderr.String())
+	}
 }

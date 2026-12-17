@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/t-silvers/plumb/internal/diag"
+	"github.com/t-silvers/plumb/internal/lint"
 	"github.com/t-silvers/plumb/internal/packs/biome"
 )
 
@@ -33,7 +34,7 @@ func rulesOf(r *diag.Reporter) []string {
 }
 
 func TestBiomePack(t *testing.T) {
-	pack := biome.New()
+	pack := biome.Pack
 
 	cases := []struct {
 		name      string
@@ -79,7 +80,7 @@ func TestBiomePack(t *testing.T) {
 				writeFile(t, dir, rel, body)
 			}
 			r := diag.NewReporter()
-			if err := pack.Run([]string{dir}, r, nil); err != nil {
+			if err := pack.RunTargets([]string{dir}, lint.DirOptions{}, r); err != nil {
 				t.Fatalf("Run: %v", err)
 			}
 			if got := rulesOf(r); !slices.Equal(got, tc.wantRules) {

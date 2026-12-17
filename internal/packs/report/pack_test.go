@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/t-silvers/plumb/internal/diag"
+	"github.com/t-silvers/plumb/internal/lint"
 	"github.com/t-silvers/plumb/internal/packs/report"
 )
 
@@ -49,7 +50,7 @@ func hasRule(r *diag.Reporter, ruleID string) bool {
 }
 
 func TestReportPackValidAndViolations(t *testing.T) {
-	pack := report.New()
+	pack := report.Pack
 
 	// Clean report repo passes.
 	ok := t.TempDir()
@@ -72,7 +73,7 @@ tasks:
 	writeFile(t, filepath.Join(ok, "analysis.py"), "def load_lock(d): return d['sha256']\n")
 
 	r := diag.NewReporter()
-	err := pack.Run([]string{"--no-secrets", ok}, r, nil)
+	err := pack.RunTargets([]string{ok}, lint.DirOptions{}, r)
 	if err != nil || r.HasErrors() {
 		t.Fatalf("expected clean report repo, hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
@@ -81,7 +82,7 @@ tasks:
 	nonReport := t.TempDir()
 	libMise := writeFile(t, filepath.Join(nonReport, "mise.toml"), "[tools]\npython = \"3.14\"\n")
 	r = diag.NewReporter()
-	err = pack.CheckFile(libMise, r)
+	err = pack.CheckFiles([]string{libMise}, lint.DiffContext{}, r)
 	if err != nil || r.HasErrors() {
 		t.Fatalf("expected non-report mise.toml to be ignored, hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
@@ -92,11 +93,11 @@ tasks:
 	nbMise := writeFile(t, filepath.Join(nbOnly, "mise.toml"), "[tools]\npython = \"3.14\"\n")
 	writeFile(t, filepath.Join(nbOnly, "Taskfile.yml"), "version: '3'\ntasks:\n  lint:\n    cmds:\n      - uv run marimo check notebooks\n  notebook:\n    cmds:\n      - uv run marimo edit notebooks/sub/explore.py\n")
 	r = diag.NewReporter()
-	if err := pack.CheckFile(nbMise, r); err != nil || r.HasErrors() {
+	if err := pack.CheckFiles([]string{nbMise}, lint.DiffContext{}, r); err != nil || r.HasErrors() {
 		t.Fatalf("notebooks-only repo mise.toml should not require Quarto/TinyTeX: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
 	r = diag.NewReporter()
-	if err := pack.Run([]string{"--no-secrets", nbOnly}, r, nil); err != nil || r.HasErrors() {
+	if err := pack.RunTargets([]string{nbOnly}, lint.DirOptions{}, r); err != nil || r.HasErrors() {
 		t.Fatalf("notebooks-only repo Run should pass without paper/ or Quarto: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
 
@@ -110,7 +111,7 @@ tasks:
 	writeFile(t, filepath.Join(bad, "analysis.py"), `LOCK = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"`+"\n")
 
 	r = diag.NewReporter()
-	err = pack.Run([]string{"--no-secrets", bad}, r, nil)
+	err = pack.RunTargets([]string{bad}, lint.DirOptions{}, r)
 	if err != nil || !r.HasErrors() {
 		t.Fatalf("expected report violations, hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
@@ -154,7 +155,7 @@ tasks:
 	writeFile(t, filepath.Join(emptyReport, "mise.toml"), "[env]\nFOO = \"1\"\n")
 	writeFile(t, filepath.Join(emptyReport, "Taskfile.yml"), "version: '3'\n")
 	r = diag.NewReporter()
-	if err := pack.Run([]string{"--no-secrets", emptyReport}, r, nil); err != nil || !r.HasErrors() {
+	if err := pack.RunTargets([]string{emptyReport}, lint.DirOptions{}, r); err != nil || !r.HasErrors() {
 		t.Fatalf("expected missing tools/tasks errors: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
 	assertRulesAndHints(t, r)
@@ -164,7 +165,7 @@ tasks:
 }
 
 func TestReportTaskfileShorthandTasks(t *testing.T) {
-	pack := report.New()
+	pack := report.Pack
 
 	// String and list shorthand tasks satisfy both Quarto render and Marimo notebook schemas.
 	shorthand := t.TempDir()
@@ -182,7 +183,7 @@ tasks:
     - cmd: uv run marimo edit notebooks/explore.py
 `)
 	r := diag.NewReporter()
-	if err := pack.Run([]string{"--no-secrets", shorthand}, r, nil); err != nil || r.HasErrors() || len(r.Diagnostics()) > 0 {
+	if err := pack.RunTargets([]string{shorthand}, lint.DirOptions{}, r); err != nil || r.HasErrors() || len(r.Diagnostics()) > 0 {
 		t.Fatalf("expected report shorthand Taskfile to pass cleanly: err=%v out=%q", err, r.String())
 	}
 
@@ -193,7 +194,7 @@ tasks:
 	writeFile(t, filepath.Join(badCmds, "mise.toml"), "[tools]\n\"github:quarto-dev/quarto-cli\" = \"latest\"\ntinytex = \"latest\"\n")
 	writeFile(t, filepath.Join(badCmds, "Taskfile.yml"), "version: '3'\ntasks:\n  paper:\n    cmds: quarto render paper/manuscript.qmd\n")
 	r = diag.NewReporter()
-	if err := pack.Run([]string{"--no-secrets", badCmds}, r, nil); err != nil || !r.HasErrors() || hasRule(r, "report/taskfile-tasks-required") {
+	if err := pack.RunTargets([]string{badCmds}, lint.DirOptions{}, r); err != nil || !r.HasErrors() || hasRule(r, "report/taskfile-tasks-required") {
 		t.Fatalf("non-list cmds must not misattribute to report/taskfile-tasks-required: err=%v out=%q", err, r.String())
 	}
 	assertRulesAndHints(t, r)

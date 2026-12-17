@@ -104,7 +104,27 @@ rule:
 	if !r.HasErrors() {
 		t.Fatal("expected HasErrors when error rule matches")
 	}
-	if len(r.Diagnostics()) != 2 || len(r.Errors()) != 1 || r.Errors()[0].RuleID != "test-err" {
-		t.Fatalf("expected 1 error + 1 advisory, got all=%+v errors=%+v", r.Diagnostics(), r.Errors())
+	var errors, advisories []string
+	for _, d := range r.Diagnostics() {
+		switch d.Severity {
+		case diag.SeverityError:
+			errors = append(errors, d.RuleID)
+		case diag.SeverityAdvisory:
+			advisories = append(advisories, d.RuleID)
+		}
+	}
+	if len(r.Diagnostics()) != 2 || len(errors) != 1 || errors[0] != "test-err" || len(advisories) != 1 || advisories[0] != "test-warn" {
+		t.Fatalf("expected 1 error + 1 advisory, got all=%+v errors=%+v", r.Diagnostics(), errors)
+	}
+}
+
+func TestRunASTGrepEmptyBatchNeedsNoTool(t *testing.T) {
+	t.Setenv("PATH", "")
+	r := diag.NewReporter()
+	if err := engine.RunASTGrep("", r); err != nil || len(r.Diagnostics()) != 0 {
+		t.Fatalf("empty batch: %v, %v", err, r.Diagnostics())
+	}
+	if err := engine.RunASTGrep("", r, t.TempDir()); err == nil || !strings.Contains(err.Error(), "ast-grep not found") {
+		t.Fatalf("an explicit directory still requires ast-grep: %v", err)
 	}
 }

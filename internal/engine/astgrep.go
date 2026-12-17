@@ -54,6 +54,10 @@ func JoinEmbeddedYAML(rulesFS fs.FS, subdir string, exclude ...string) string {
 // Non-zero exits without valid error diagnostics on stdout (e.g. mise shim trust errors or bad flags)
 // fail closed as errors.
 func RunASTGrep(inlineRules string, r *diag.Reporter, targets ...string) error {
+	// An empty ruleset bucket needs no tool, even when PATH is empty.
+	if len(targets) == 0 {
+		return nil
+	}
 	bin, err := exec.LookPath("ast-grep")
 	if err != nil {
 		return errors.New("ast-grep not found on PATH (run `plumb doctor`)")
@@ -66,8 +70,7 @@ func RunASTGrep(inlineRules string, r *diag.Reporter, targets ...string) error {
 	runErr := cmd.Run()
 
 	if runErr != nil {
-		var exitErr *exec.ExitError
-		if !errors.As(runErr, &exitErr) || exitErr.ExitCode() != 1 || len(bytes.TrimSpace(stdout.Bytes())) == 0 {
+		if exitErr, ok := errors.AsType[*exec.ExitError](runErr); !ok || exitErr.ExitCode() != 1 {
 			return astGrepToolError(runErr, stderr.Bytes())
 		}
 	}

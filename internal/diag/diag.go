@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -54,12 +55,7 @@ func (r *Reporter) Emit(d Diagnostic) {
 func (r *Reporter) HasErrors() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, d := range r.diags {
-		if d.Severity == SeverityError {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(r.diags, func(d Diagnostic) bool { return d.Severity == SeverityError })
 }
 
 // Diagnostics returns a snapshot copy of all recorded diagnostics in emission order.
@@ -68,19 +64,6 @@ func (r *Reporter) Diagnostics() []Diagnostic {
 	defer r.mu.Unlock()
 	out := make([]Diagnostic, len(r.diags))
 	copy(out, r.diags)
-	return out
-}
-
-// Errors returns a snapshot copy of only SeverityError diagnostics.
-func (r *Reporter) Errors() []Diagnostic {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var out []Diagnostic
-	for _, d := range r.diags {
-		if d.Severity == SeverityError {
-			out = append(out, d)
-		}
-	}
 	return out
 }
 
@@ -94,13 +77,8 @@ type TextOptions struct {
 }
 
 // WriteText renders recorded diagnostics in a compact, human- and agent-readable text format.
-// When errorsOnly is true, SeverityAdvisory diagnostics are strictly omitted.
-func (r *Reporter) WriteText(w io.Writer, errorsOnly bool) error {
-	return r.WriteTextWithOptions(w, TextOptions{ErrorsOnly: errorsOnly})
-}
-
-// WriteTextWithOptions renders recorded diagnostics using opts.
-func (r *Reporter) WriteTextWithOptions(w io.Writer, opts TextOptions) error {
+// ErrorsOnly strictly omits advisory diagnostics. DedupHints affects only rendering.
+func (r *Reporter) WriteText(w io.Writer, opts TextOptions) error {
 	type hintKey struct{ ruleID, hint string }
 	var seen map[hintKey]bool
 	if opts.DedupHints {
@@ -129,19 +107,15 @@ func (r *Reporter) WriteTextWithOptions(w io.Writer, opts TextOptions) error {
 
 // WriteJSON renders all recorded diagnostics as a single JSON array ([] when empty).
 func (r *Reporter) WriteJSON(w io.Writer) error {
-	diags := r.Diagnostics()
-	if diags == nil {
-		diags = []Diagnostic{}
-	}
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
-	return enc.Encode(diags)
+	return enc.Encode(r.Diagnostics())
 }
 
 // String renders all recorded diagnostics (errors and advisories) as text.
 func (r *Reporter) String() string {
 	var b strings.Builder
-	_ = r.WriteText(&b, false)
+	_ = r.WriteText(&b, TextOptions{})
 	return b.String()
 }
 

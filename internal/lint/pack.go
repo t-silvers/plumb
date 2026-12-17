@@ -1,9 +1,8 @@
 package lint
 
 import (
-	"errors"
-	"flag"
-	"io"
+	"fmt"
+	"os"
 
 	"github.com/t-silvers/plumb/internal/diag"
 )
@@ -16,61 +15,6 @@ type ToolCheck struct {
 	Optional    bool
 }
 
-// FlagError wraps a flag.FlagSet.Parse error that was already written to errOut.
-type FlagError struct {
-	Err error
-}
-
-func (e FlagError) Error() string { return e.Err.Error() }
-func (e FlagError) Unwrap() error { return e.Err }
-
-type packOutputConfig struct {
-	io.Writer
-	jsonOut bool
-}
-
-// ParseFlags parses pack CLI flags into fs, registering the shared --json flag and
-// writing usage and parse errors to errOut. Non-ErrHelp parse failures are wrapped in
-// FlagError so CLI dispatch does not double-print them.
-func ParseFlags(fs *flag.FlagSet, args []string, errOut io.Writer) error {
-	if errOut == nil {
-		errOut = io.Discard
-	}
-	var jsonFlag *bool
-	if fs.Lookup("json") == nil {
-		jsonFlag = fs.Bool("json", false, "emit diagnostics as JSON")
-	}
-	fs.SetOutput(errOut)
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return err
-		}
-		return FlagError{Err: err}
-	}
-	if jsonFlag != nil {
-		if cfg, ok := errOut.(*packOutputConfig); ok {
-			cfg.jsonOut = *jsonFlag
-		}
-	}
-	return nil
-}
-
-// Pack is a self-contained framework rule pack (e.g., dlt, mise).
-// CheckFile and Run emit structured diagnostics into r; errOut receives flag help or parse errors.
-type Pack interface {
-	Name() string
-	Summary() string
-	CheckFile(path string, r *diag.Reporter) error
-	Run(args []string, r *diag.Reporter, errOut io.Writer) error
-	Tools() []ToolCheck
-}
-
-// BatchPack is an optional interface implemented by packs that can check a batch of
-// files more efficiently (for example, grouping ast-grep invocations per ruleset).
-type BatchPack interface {
-	CheckFiles(paths []string, r *diag.Reporter) error
-}
-
 // DiffContext holds the git baseline for diff-scoped runs (hook stop, --changed, --branch).
 // Empty BaseRef means full-file mode (or unborn HEAD).
 type DiffContext struct {
@@ -78,14 +22,67 @@ type DiffContext struct {
 	BaseRef  string
 }
 
-// DiffPack is an optional interface for packs that scope diagnostics against a git baseline.
-type DiffPack interface {
-	CheckFilesWithDiff(paths []string, diff DiffContext, r *diag.Reporter) error
+// Pack describes a framework's CLI surface and its two checking operations.
+// File checks receive a whole batch so external tools can run once per ruleset.
+type Pack struct {
+	Name, Summary string
+	Tools         []ToolCheck
+	Multiple      bool
+	Secrets       bool
+	CheckDir      func(string, DirOptions, *diag.Reporter) error
+	CheckFiles    FileCheck
 }
 
-// AuditPack is an optional interface for packs participating in repo-wide `plumb audit`.
-// Implementations skip inapplicable directories silently (ran=false, err=nil), never emit
-// absent-framework errors, and never perform secret scanning (centralized by `plumb audit`).
-type AuditPack interface {
-	AuditDir(dir string, r *diag.Reporter) (ran bool, err error)
+type FileCheck func([]string, DiffContext, *diag.Reporter) error
+
+// EachFile adapts a validator that checks files independently, in caller order.
+func EachFile(check func(string, *diag.Reporter) error) FileCheck {
+	return func(paths []string, _ DiffContext, r *diag.Reporter) error {
+		for _, path := range paths {
+			if err := check(path, r); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
+// Audit skips absent frameworks and leaves secrets to a single central pass.
+// Direct commands can scan at a pack-specific point in directory validation.
+type DirOptions struct {
+	Audit                bool
+	ScanSecrets          SecretScanner
+	PipelinesDir, DuckDB string
+}
+
+// RunTargets processes direct pack arguments in order. Unlike check, a direct
+// command accepts directories and treats a missing path as an invocation error.
+func (p Pack) RunTargets(targets []string, opts DirOptions, r *diag.Reporter) error {
+	if !p.Multiple && len(targets) > 1 {
+		return fmt.Errorf("expected at most one target path (pass flags before the path): %v", targets)
+	}
+	if len(targets) == 0 {
+		targets = []string{"."}
+	}
+	for _, path := range targets {
+		info, err := os.Stat(path)
+		if err != nil {
+			return fmt.Errorf("path not found: %s", path)
+		}
+		if info.IsDir() {
+			if err := p.CheckDir(path, opts, r); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := p.CheckFiles([]string{path}, DiffContext{}, r); err != nil {
+			return err
+		}
+		if opts.ScanSecrets != nil {
+			if err := opts.ScanSecrets(path, r); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

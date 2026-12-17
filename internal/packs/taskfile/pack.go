@@ -1,93 +1,48 @@
 package taskfile
 
 import (
-	"flag"
-	"fmt"
-	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 
-	"go.yaml.in/yaml/v3"
-
 	"github.com/t-silvers/plumb/internal/diag"
 	"github.com/t-silvers/plumb/internal/engine"
 	"github.com/t-silvers/plumb/internal/lint"
+	"github.com/t-silvers/plumb/internal/taskyaml"
 )
 
-type Pack struct{}
-
-func New() Pack                      { return Pack{} }
-func (Pack) Name() string            { return "taskfile" }
-func (Pack) Tools() []lint.ToolCheck { return nil }
-func (Pack) Summary() string {
-	return "Check Go Task Taskfiles for semantic traps, included-file leakage, and style"
+// New shares one local include cache across the targets of this invocation.
+func New() lint.Pack {
+	var resolver includeResolver
+	return lint.Pack{
+		Name:       "taskfile",
+		Summary:    "Check Go Task Taskfiles for semantic traps, included-file leakage, and style",
+		Multiple:   true,
+		CheckDir:   resolver.checkDir,
+		CheckFiles: resolver.checkFiles,
+	}
 }
 
-var (
-	_ lint.BatchPack = Pack{}
-	_ lint.AuditPack = Pack{}
-)
-
-func (Pack) AuditDir(dir string, r *diag.Reporter) (bool, error) {
-	var resolver includeResolver
-	files, err := findTaskfiles(dir, &resolver)
-	if err != nil || len(files) == 0 {
-		return false, err
+func (resolver *includeResolver) checkDir(dir string, _ lint.DirOptions, r *diag.Reporter) error {
+	files, err := findTaskfiles(dir, resolver)
+	if err != nil {
+		return err
 	}
 	for _, f := range files {
 		if err := checkTaskfile(f.display, f.abs, f.isIncluded, r); err != nil {
-			return true, err
-		}
-	}
-	return true, nil
-}
-
-func (Pack) CheckFile(path string, r *diag.Reporter) error {
-	return (Pack{}).CheckFiles([]string{path}, r)
-}
-
-func (Pack) CheckFiles(paths []string, r *diag.Reporter) error {
-	var resolver includeResolver
-	for _, path := range paths {
-		if err := checkSinglePath(path, &resolver, r); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (Pack) Run(args []string, r *diag.Reporter, errOut io.Writer) error {
-	flags := flag.NewFlagSet("plumb taskfile", flag.ContinueOnError)
-	if err := lint.ParseFlags(flags, args, errOut); err != nil {
-		return err
-	}
-	targets := flags.Args()
-	if len(targets) == 0 {
-		targets = []string{"."}
-	}
-	var resolver includeResolver
-	for _, t := range targets {
-		info, err := os.Stat(t)
-		if err != nil {
-			return fmt.Errorf("path not found: %s", t)
-		}
-		if !info.IsDir() {
-			if err := checkSinglePath(t, &resolver, r); err != nil {
-				return err
-			}
-			continue
-		}
-		files, err := findTaskfiles(t, &resolver)
-		if err != nil {
+func (resolver *includeResolver) checkFiles(paths []string, _ lint.DiffContext, r *diag.Reporter) error {
+	for _, path := range paths {
+		if err := checkSinglePath(path, resolver, r); err != nil {
 			return err
-		}
-		for _, f := range files {
-			if err := checkTaskfile(f.display, f.abs, f.isIncluded, r); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
@@ -109,18 +64,11 @@ func checkSinglePath(path string, resolver *includeResolver, r *diag.Reporter) e
 }
 
 func checkTaskfile(displayPath, absPath string, isIncluded bool, r *diag.Reporter) error {
-	data, err := os.ReadFile(absPath)
-	if err != nil {
-		return err
-	}
-	var doc yaml.Node
-	if err := yaml.Unmarshal(data, &doc); err != nil {
-		return fmt.Errorf("%s: %w", displayPath, err)
-	}
-	if root := documentMapping(&doc); root != nil {
+	root, err := taskyaml.Read(absPath, displayPath)
+	if root != nil {
 		analyzeTaskfile(displayPath, root, isIncluded, r)
 	}
-	return nil
+	return err
 }
 
 type discoveredFile struct {
@@ -133,7 +81,7 @@ func findTaskfiles(root string, resolver *includeResolver) ([]discoveredFile, er
 	if err != nil {
 		return nil, err
 	}
-	resolvedRoot := evalSymlinksOrClean(absRoot)
+	resolvedRoot := engine.CanonicalPath(absRoot)
 	bound := repoBound(resolvedRoot)
 
 	var out []discoveredFile
@@ -141,16 +89,7 @@ func findTaskfiles(root string, resolver *includeResolver) ([]discoveredFile, er
 	seen := map[string]bool{}
 
 	// Walk resolvedRoot so symlinked directory targets are traversed while keeping root as display prefix.
-	err = filepath.WalkDir(resolvedRoot, func(p string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if d.IsDir() {
-			if p != resolvedRoot && isSkippedDirName(d.Name()) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
+	err = engine.WalkFiles(resolvedRoot, isSkippedDirName, func(p string, d fs.DirEntry) error {
 		if !isYAMLExt(d.Name()) {
 			return nil
 		}
@@ -163,7 +102,7 @@ func findTaskfiles(root string, resolver *includeResolver) ([]discoveredFile, er
 		if !isTaskfileBaseName(d.Name()) && !underTaskfiles {
 			return nil
 		}
-		if resolved := evalSymlinksOrClean(p); !seen[resolved] {
+		if resolved := engine.CanonicalPath(p); !seen[resolved] {
 			seen[resolved] = true
 			out = append(out, discoveredFile{display, p, underTaskfiles})
 			if isPrimaryRootName(d.Name()) && !underTaskfiles {
@@ -178,12 +117,10 @@ func findTaskfiles(root string, resolver *includeResolver) ([]discoveredFile, er
 
 	includedSet := map[string]bool{}
 	for _, rtf := range rootTaskfiles {
-		for inc := range resolver.includesOf(rtf) {
-			includedSet[inc] = true
-		}
+		maps.Copy(includedSet, resolver.includesOf(rtf))
 	}
 	for i := range out {
-		if includedSet[evalSymlinksOrClean(out[i].abs)] {
+		if includedSet[engine.CanonicalPath(out[i].abs)] {
 			out[i].isIncluded = true
 		}
 	}
@@ -193,7 +130,7 @@ func findTaskfiles(root string, resolver *includeResolver) ([]discoveredFile, er
 		if seen[inc] || !isYAMLExt(inc) || !engine.IsWithinDir(inc, resolvedRoot) {
 			continue
 		}
-		if rel, err := filepath.Rel(resolvedRoot, inc); err == nil && !hasRelDir(rel, isSkippedDirName) && fileExists(inc) {
+		if rel, err := filepath.Rel(resolvedRoot, inc); err == nil && !hasRelDir(rel, isSkippedDirName) && engine.FileExists(inc) {
 			extra = append(extra, inc)
 		}
 	}
@@ -205,15 +142,13 @@ func findTaskfiles(root string, resolver *includeResolver) ([]discoveredFile, er
 	return out, nil
 }
 
-var primaryRootNames = []string{"Taskfile.yml", "Taskfile.yaml", "taskfile.yml", "taskfile.yaml"}
-
 func isYAMLExt(path string) bool {
 	ext := strings.ToLower(filepath.Ext(path))
 	return ext == ".yml" || ext == ".yaml"
 }
 
 func isPrimaryRootName(base string) bool {
-	return slices.Contains(primaryRootNames, base)
+	return slices.Contains(taskyaml.PrimaryNames, base)
 }
 
 func isTaskfileBaseName(base string) bool {
@@ -221,19 +156,7 @@ func isTaskfileBaseName(base string) bool {
 }
 
 func isSkippedDirName(name string) bool {
-	return strings.HasPrefix(name, ".") || engine.IsSkippedDir(name) || name == "openspec" || name == "testdata"
-}
-
-func fileExists(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && !info.IsDir()
-}
-
-func evalSymlinksOrClean(path string) string {
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		return resolved
-	}
-	return filepath.Clean(path)
+	return engine.HiddenOrGenerated(name) || name == "openspec" || name == "testdata"
 }
 
 func hasRelDir(relPath string, match func(string) bool) bool {
@@ -260,7 +183,7 @@ func repoBound(dir string) string {
 
 func hasSkippedSegment(displayPath, absPath, bound string) bool {
 	if bound != "" {
-		if rel, err := filepath.Rel(evalSymlinksOrClean(bound), evalSymlinksOrClean(absPath)); err == nil && filepath.IsLocal(rel) {
+		if rel, err := filepath.Rel(engine.CanonicalPath(bound), engine.CanonicalPath(absPath)); err == nil && filepath.IsLocal(rel) {
 			return hasRelDir(rel, isSkippedDirName)
 		}
 	}
@@ -281,16 +204,16 @@ func (ir *includeResolver) classify(absPath, bound string) (matched, isIncluded 
 
 func isUnderTaskfilesDir(absPath, bound string) bool {
 	isTaskfiles := func(s string) bool { return s == "taskfiles" }
-	resolved := evalSymlinksOrClean(absPath)
+	resolved := engine.CanonicalPath(absPath)
 	if bound != "" {
-		rel, err := filepath.Rel(evalSymlinksOrClean(bound), resolved)
+		rel, err := filepath.Rel(engine.CanonicalPath(bound), resolved)
 		return err == nil && filepath.IsLocal(rel) && hasRelDir(rel, isTaskfiles)
 	}
 	base := filepath.Base(resolved)
 	for cur, depth := filepath.Dir(resolved), 0; depth < 8; depth++ {
 		if filepath.Base(cur) == "taskfiles" {
 			if depth == 0 && isPrimaryRootName(base) {
-				return hasPrimaryRootTaskfile(filepath.Dir(cur))
+				return taskyaml.Primary(filepath.Dir(cur)) != ""
 			}
 			return true
 		}
@@ -303,23 +226,14 @@ func isUnderTaskfilesDir(absPath, bound string) bool {
 	return false
 }
 
-func hasPrimaryRootTaskfile(dir string) bool {
-	for _, name := range primaryRootNames {
-		if fileExists(filepath.Join(dir, name)) {
-			return true
-		}
-	}
-	return false
-}
-
 // ancestorRootTaskfiles returns primary root Taskfiles in strictly enclosing parent directories up to bound.
 func ancestorRootTaskfiles(startDir, bound string) []string {
 	resolvedBound := ""
 	if bound != "" {
-		resolvedBound = evalSymlinksOrClean(bound)
+		resolvedBound = engine.CanonicalPath(bound)
 	}
 	var out []string
-	cur := evalSymlinksOrClean(startDir)
+	cur := engine.CanonicalPath(startDir)
 	for depth := 0; depth < 12; depth++ {
 		if resolvedBound != "" && cur == resolvedBound {
 			break
@@ -328,8 +242,8 @@ func ancestorRootTaskfiles(startDir, bound string) []string {
 		if parent == cur || (resolvedBound != "" && !engine.IsWithinDir(parent, resolvedBound)) {
 			break
 		}
-		for _, name := range primaryRootNames {
-			if cand := filepath.Join(parent, name); fileExists(cand) {
+		for _, name := range taskyaml.PrimaryNames {
+			if cand := filepath.Join(parent, name); engine.FileExists(cand) {
 				out = append(out, cand)
 			}
 		}
@@ -339,20 +253,20 @@ func ancestorRootTaskfiles(startDir, bound string) []string {
 }
 
 func (ir *includeResolver) isTargetedByAncestorRoot(absPath, bound string) bool {
-	resolved := evalSymlinksOrClean(absPath)
+	resolved := engine.CanonicalPath(absPath)
 	resolvedBound := ""
 	if bound != "" {
-		resolvedBound = evalSymlinksOrClean(bound)
+		resolvedBound = engine.CanonicalPath(bound)
 	}
 	for dir, depth := filepath.Dir(absPath), 0; depth < 12; depth++ {
-		for _, name := range primaryRootNames {
+		for _, name := range taskyaml.PrimaryNames {
 			cand := filepath.Join(dir, name)
-			if evalSymlinksOrClean(cand) != resolved && fileExists(cand) && ir.includesOf(cand)[resolved] {
+			if engine.CanonicalPath(cand) != resolved && engine.FileExists(cand) && ir.includesOf(cand)[resolved] {
 				return true
 			}
 		}
 		parent := filepath.Dir(dir)
-		if parent == dir || (resolvedBound != "" && (evalSymlinksOrClean(dir) == resolvedBound || !engine.IsWithinDir(evalSymlinksOrClean(parent), resolvedBound))) {
+		if parent == dir || (resolvedBound != "" && (engine.CanonicalPath(dir) == resolvedBound || !engine.IsWithinDir(engine.CanonicalPath(parent), resolvedBound))) {
 			break
 		}
 		dir = parent
@@ -361,70 +275,32 @@ func (ir *includeResolver) isTargetedByAncestorRoot(absPath, bound string) bool 
 }
 
 func (ir *includeResolver) includesOf(rootTaskfile string) map[string]bool {
-	resolvedRoot := evalSymlinksOrClean(rootTaskfile)
+	resolvedRoot := engine.CanonicalPath(rootTaskfile)
 	if ir.cache == nil {
 		ir.cache = map[string]map[string]bool{}
 	}
 	if cached, ok := ir.cache[resolvedRoot]; ok {
 		return cached
 	}
-	out := map[string]bool{}
-	collectLocalIncludes(rootTaskfile, map[string]bool{resolvedRoot: true}, out)
+	out := map[string]bool{resolvedRoot: true}
+	collectLocalIncludes(rootTaskfile, out)
 	delete(out, resolvedRoot)
 	ir.cache[resolvedRoot] = out
 	return out
 }
 
-func collectLocalIncludes(taskfilePath string, visited, out map[string]bool) {
-	data, err := os.ReadFile(taskfilePath)
-	if err != nil {
-		return
-	}
-	var doc yaml.Node
-	if err := yaml.Unmarshal(data, &doc); err != nil {
-		return
-	}
-	baseDir := filepath.Dir(taskfilePath)
-	for _, p := range orderedMapPairs(mapVal(documentMapping(&doc), "includes")) {
-		v := derefAlias(p.val)
-		if v != nil && v.Kind == yaml.MappingNode {
-			v = mapVal(v, "taskfile")
-		}
-		if v == nil || v.Kind != yaml.ScalarNode {
+func collectLocalIncludes(taskfilePath string, visited map[string]bool) {
+	root, _ := taskyaml.Read(taskfilePath, taskfilePath)
+	for _, value := range taskyaml.Pairs(taskyaml.Lookup(root, "includes")) {
+		target := taskyaml.LocalInclude(taskfilePath, taskyaml.Deref(value))
+		if target == "" {
 			continue
 		}
-		raw := strings.TrimSpace(v.Value)
-		if raw == "" || strings.Contains(raw, "://") || strings.HasPrefix(raw, "git::") || strings.HasPrefix(raw, "git@") || strings.Contains(raw, "{{") {
-			continue
-		}
-		if !filepath.IsAbs(raw) {
-			raw = filepath.Join(baseDir, raw)
-		}
-		targetFile := resolveIncludePath(raw)
-		if targetFile == "" {
-			continue
-		}
-		resolved := evalSymlinksOrClean(targetFile)
-		out[resolved] = true
+		// Deduplicate by real path, but resolve nested includes from the lexical target.
+		resolved := engine.CanonicalPath(target)
 		if !visited[resolved] {
 			visited[resolved] = true
-			collectLocalIncludes(targetFile, visited, out)
+			collectLocalIncludes(target, visited)
 		}
 	}
-}
-
-func resolveIncludePath(target string) string {
-	info, err := os.Stat(target)
-	if err != nil {
-		return ""
-	}
-	if !info.IsDir() {
-		return target
-	}
-	for _, name := range primaryRootNames {
-		if cand := filepath.Join(target, name); fileExists(cand) {
-			return cand
-		}
-	}
-	return ""
 }

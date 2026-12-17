@@ -24,17 +24,14 @@ Thin executable entrypoint. Resolves the build version, constructs the ordered s
 
 ### `internal/diag`
 
-Defines the shared `Diagnostic` record (`Path`, `Line`, `Col`, `RuleID`, `Severity`, `Message`, `Hint`) and the concurrency-safe `Reporter`. All text, deduplicated Stop-hook text (`WriteTextWithOptions`), and JSON formatting lives here so packs never write directly to stdout or stderr.
+Defines the shared `Diagnostic` record (`Path`, `Line`, `Col`, `RuleID`, `Severity`, `Message`, `Hint`) and the concurrency-safe `Reporter`. All text, deduplicated Stop-hook text (`WriteText`), and JSON formatting lives here so packs never write directly to stdout or stderr.
 
 ### `internal/lint`
 
 Owns CLI dispatch, pack contracts, Git diff scoping, and the agent Stop-hook adapter:
 
 - **`cli.go`** — dispatches `audit`, `check`, `hook`, `doctor`, and per-pack subcommands (`plumb <pack> ...`), enforces mutually exclusive file/diff scopes, centralizes single-pass secret scanning for `audit`, and maps `Reporter` state to exit codes.
-- **`pack.go`** — defines the `Pack` interface (`CheckFile`, `Run`, `Tools`) plus three optional specialization interfaces:
-  - `BatchPack` (`CheckFiles`) for packs that batch external invocations (such as `ast-grep`) across multiple files.
-  - `DiffPack` (`CheckFilesWithDiff`) for packs that compare modified files against a Git baseline (`DiffContext`).
-  - `AuditPack` (`AuditDir`) for packs participating in repo-wide `plumb audit`, skipping inapplicable directories silently and leaving secret scanning to `audit`.
+- **`pack.go`** — defines ordered pack descriptors with command metadata, directory validation and batch file checks. `DiffContext` carries a Git baseline for scoped checks. Direct pack invocations share target selection and file scanning. Directory checks control when to scan secrets, while audit owns one central scan.
 - **`scope.go`** — resolves `--changed` (uncommitted tracked edits plus untracked non-ignored files, including unborn `HEAD`) and `--branch <ref>` (merge-base diff) via `git`.
 - **`hook.go` & `fastgate.go`** — adapts `plumb check --changed --secrets` to the Stop-hook JSON protocols expected by Codex, Claude Code, and Antigravity, deduplicating repeated `(RuleID, Hint)` blocks, enforcing single-retry loop guards, filtering strictly to `error` diagnostics, and optionally running a repository-root `Taskfile.yml`'s public `check:fast` task under a bounded process-group timeout and capped output budget.
 
@@ -45,7 +42,12 @@ Reusable checking engines shared across packs:
 - **`cue.go`** — compiles embedded CUE schemas once (`sync.Once`), indexes `@plumb(rule="...", hint="...")` schema attributes by line so CUE unification failures map to stable rule IDs and remediation hints, and decodes TOML, JSON, JSONC (via line/column-preserving comment and trailing-comma stripping), and YAML inputs with source positions.
 - **`secrets.go`** — embeds Betterleaks in-process with its prefilter, skips binaries and gitignored paths in Git repos, and applies a narrow exemption filter for common non-secret data-modeling key names (such as `citation_key` or `surrogate_key`).
 - **`astgrep.go`** — concatenates embedded YAML rule files for `ast-grep scan --inline-rules --json=stream` and fails closed if `ast-grep` exits non-zero without valid error diagnostics.
-- **`gitignore.go`** — wraps `git check-ignore` and provides shared Git repo-root discovery and skipped-directory lists.
+- **`gitignore.go`** — wraps `git check-ignore` and provides shared Git repo-root discovery.
+- **`files.go`** — walks files with pack-specific pruning and provides common file, directory and symlink checks.
+
+### `internal/taskyaml`
+
+Shares ordered YAML mapping reads, primary Taskfile selection and local include resolution between the Taskfile analyzer and the Stop hook. The analyzer follows recursive includes. The hook checks only the repository root and direct includes exposing the gate.
 
 ### `internal/packs/<pack>`
 

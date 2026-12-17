@@ -2,9 +2,7 @@ package dlt
 
 import (
 	"embed"
-	"flag"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -38,99 +36,22 @@ var (
 	stateRules       = engine.NewCUESchema("dlt-state.cue", stateCUE)
 )
 
-type Pack struct{}
-
-func New() Pack { return Pack{} }
-
-func (Pack) Name() string { return "dlt" }
-func (Pack) Summary() string {
-	return "Check dlt configs, Python code, secrets, and local pipeline state"
-}
-
-func (Pack) Tools() []lint.ToolCheck {
-	return []lint.ToolCheck{
+var Pack = lint.Pack{
+	Name:    "dlt",
+	Summary: "Check dlt configs, Python code, secrets, and local pipeline state",
+	Secrets: true,
+	Tools: []lint.ToolCheck{
 		{Name: "ast-grep", VersionArg: "--version", InstallHint: "mise use -g ast-grep"},
 		{Name: "duckdb", VersionArg: "--version", InstallHint: "mise use -g duckdb", Optional: true},
-	}
+	},
+	CheckDir:   checkDir,
+	CheckFiles: checkFiles,
 }
 
-var (
-	_ lint.BatchPack = Pack{}
-	_ lint.AuditPack = Pack{}
-)
-
-// AuditDir runs dlt checks when a directory contains .dlt/config.toml or Python files importing dlt.
-// It skips silently when neither marker is present, never invokes ast-grep without Python files,
-// and leaves secret scanning to `plumb audit`.
-func (Pack) AuditDir(dir string, r *diag.Reporter) (bool, error) {
-	absTarget, err := filepath.Abs(dir)
-	if err != nil {
-		return false, err
-	}
-	rootBound := engine.GitRepoRoot(absTarget)
-	configs := 0
-	hasPipelines := false
-	hasPy := false
-	var dltPyFiles []string
-
-	err = filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if d.IsDir() {
-			name := d.Name()
-			if p != dir && (engine.IsSkippedDir(name) || (strings.HasPrefix(name, ".") && name != ".dlt")) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.Name() == "config.toml" && filepath.Base(filepath.Dir(p)) == ".dlt" {
-			configs++
-			if err := configRules.Validate(p, r); err != nil {
-				return err
-			}
-			hasPipelines = hasPipelines || len(declaredPipelines(p)) > 0
-			checkMiseDevRefresh(p, rootBound, r)
-			return nil
-		}
-		if filepath.Ext(d.Name()) == ".py" {
-			hasPy = true
-			if importsDLT(p) {
-				dltPyFiles = append(dltPyFiles, p)
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return false, err
-	}
-	if configs == 0 && len(dltPyFiles) == 0 {
-		return false, nil
-	}
-	if configs > 0 {
-		if hasPy {
-			if err := engine.RunASTGrep(rulesFor(hasPipelines), r, dir); err != nil {
-				return true, err
-			}
-		}
-		return true, nil
-	}
-	if err := engine.RunASTGrep(embeddedASTRules, r, dltPyFiles...); err != nil {
-		return true, err
-	}
-	return true, nil
-}
-
-// CheckFile checks a single edited file during `plumb check` or hook runs.
-func (Pack) CheckFile(path string, r *diag.Reporter) error {
-	return (Pack{}).CheckFiles([]string{path}, r)
-}
-
-// CheckFiles checks a batch of files, grouping Python files by dlt ruleset so
-// ast-grep runs at most once per non-empty ruleset bucket.
-func (Pack) CheckFiles(paths []string, r *diag.Reporter) error {
+// checkFiles groups Python files by dlt ruleset so ast-grep runs at most once per non-empty batch.
+func checkFiles(paths []string, _ lint.DiffContext, r *diag.Reporter) error {
 	var pipelinePyFiles, embeddedPyFiles []string
-	cfgHasPipelines := map[string]bool{}
+	names := pipelineCache{}
 
 	for _, path := range paths {
 		abs, err := filepath.Abs(path)
@@ -142,150 +63,118 @@ func (Pack) CheckFiles(paths []string, r *diag.Reporter) error {
 			if err := configRules.Validate(path, r); err != nil {
 				return err
 			}
-			checkMiseDevRefresh(abs, engine.GitRepoRoot(filepath.Dir(filepath.Dir(abs))), r)
+			checkMiseDevRefresh(abs, engine.GitRepoRoot(filepath.Dir(filepath.Dir(abs))), names.forConfig(abs), r)
 		case filepath.Base(abs) == "mise.dev.toml":
-			checkMiseDevForFile(abs, r)
+			checkMiseDevForFile(abs, names, r)
 		case filepath.Ext(abs) == ".py":
 			cfg := findDLTConfig(filepath.Dir(abs))
-			if cfg != "" {
-				hasPipes, ok := cfgHasPipelines[cfg]
-				if !ok {
-					hasPipes = len(declaredPipelines(cfg)) > 0
-					cfgHasPipelines[cfg] = hasPipes
-				}
-				if hasPipes {
-					pipelinePyFiles = append(pipelinePyFiles, path)
-				} else {
-					embeddedPyFiles = append(embeddedPyFiles, path)
-				}
-			} else if importsDLT(abs) {
+			if cfg != "" && len(names.forConfig(cfg)) > 0 {
+				pipelinePyFiles = append(pipelinePyFiles, path)
+			} else if cfg != "" || importsDLT(abs) {
 				embeddedPyFiles = append(embeddedPyFiles, path)
 			}
 		}
 	}
-	if len(pipelinePyFiles) > 0 {
-		if err := engine.RunASTGrep(astRules, r, pipelinePyFiles...); err != nil {
-			return err
-		}
-	}
-	if len(embeddedPyFiles) > 0 {
-		if err := engine.RunASTGrep(embeddedASTRules, r, embeddedPyFiles...); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (Pack) Run(args []string, r *diag.Reporter, errOut io.Writer) error {
-	flags := flag.NewFlagSet("plumb dlt", flag.ContinueOnError)
-	pipelinesFlag := flags.String("pipelines-dir", "", "live dlt pipelines_dir for schema/state/GC checks")
-	duckdbPath := flags.String("duckdb", "", "DuckDB file for timestamped dev_mode schema check")
-	noSecrets := flags.Bool("no-secrets", false, "skip Betterleaks secret scan")
-	if err := lint.ParseFlags(flags, args, errOut); err != nil {
+	if err := engine.RunASTGrep(astRules, r, pipelinePyFiles...); err != nil {
 		return err
 	}
-	if flags.NArg() > 1 {
-		return fmt.Errorf("expected at most one target path (pass flags before the path): %v", flags.Args())
-	}
-
-	target := "."
-	if flags.NArg() == 1 {
-		target = flags.Arg(0)
-	}
-	info, err := os.Stat(target)
-	if err != nil {
-		return fmt.Errorf("path not found: %s", target)
-	}
-	if !info.IsDir() {
-		if err := (Pack{}).CheckFile(target, r); err != nil {
-			return err
-		}
-		if !*noSecrets {
-			if err := engine.ScanSecrets(target, r); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	hasPipelines, err := validateDLTConfigs(target, r)
-	if err != nil {
-		return err
-	}
-
-	steps := []func() error{
-		func() error { return engine.RunASTGrep(rulesFor(hasPipelines), r, target) },
-	}
-	if !*noSecrets {
-		steps = append(steps, func() error { return engine.ScanSecrets(target, r) })
-	}
-
-	pipelinesDir := *pipelinesFlag
-	if pipelinesDir == "" {
-		if envDir := os.Getenv("DLT_DATA_DIR"); envDir != "" {
-			candidate := filepath.Join(envDir, "pipelines")
-			if info, err := os.Stat(candidate); err == nil && info.IsDir() {
-				pipelinesDir = candidate
-			}
-		}
-	}
-	if pipelinesDir != "" {
-		steps = append(steps, func() error { return checkPipelines(pipelinesDir, r) })
-	}
-	if *duckdbPath != "" {
-		steps = append(steps, func() error { return checkDuckDBDevSchemas(*duckdbPath, r) })
-	}
-
-	for _, step := range steps {
-		if err := step(); err != nil {
-			return err
-		}
-	}
-	return nil
+	return engine.RunASTGrep(embeddedASTRules, r, embeddedPyFiles...)
 }
 
-func validateDLTConfigs(target string, r *diag.Reporter) (hasPipelines bool, err error) {
+// One batch may refer to a config directly, through a dev overlay and via
+// several Python files. Cache even the absence of declared pipelines.
+type pipelineCache map[string][]string
+
+func (c pipelineCache) forConfig(path string) []string {
+	if names, ok := c[path]; ok {
+		return names
+	}
+	c[path] = declaredPipelines(path)
+	return c[path]
+}
+
+// In audit mode, run dlt checks only for .dlt/config.toml or Python files importing dlt.
+// Never invoke ast-grep without Python files in audit, and leave secrets to the central pass.
+func checkDir(target string, opts lint.DirOptions, r *diag.Reporter) error {
 	absTarget, err := filepath.Abs(target)
 	if err != nil {
-		return false, err
+		return err
 	}
 	rootBound := engine.GitRepoRoot(absTarget)
-	configs := 0
-	err = filepath.WalkDir(target, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			name := d.Name()
-			if p != target && (engine.IsSkippedDir(name) || (strings.HasPrefix(name, ".") && name != ".dlt")) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
+	hasConfig := false
+	hasPipelines := false
+	hasPy := false
+	var dltPyFiles []string
+
+	err = engine.WalkFiles(target, func(name string) bool {
+		return engine.IsSkippedDir(name) || (strings.HasPrefix(name, ".") && name != ".dlt")
+	}, func(p string, d fs.DirEntry) error {
 		if d.Name() == "config.toml" && filepath.Base(filepath.Dir(p)) == ".dlt" {
-			configs++
+			hasConfig = true
 			if err := configRules.Validate(p, r); err != nil {
 				return err
 			}
-			hasPipelines = hasPipelines || len(declaredPipelines(p)) > 0
-			checkMiseDevRefresh(p, rootBound, r)
+			names := declaredPipelines(p)
+			hasPipelines = hasPipelines || len(names) > 0
+			checkMiseDevRefresh(p, rootBound, names, r)
+			return nil
+		}
+		if opts.Audit && filepath.Ext(d.Name()) == ".py" {
+			hasPy = true
+			if !hasConfig && importsDLT(p) {
+				dltPyFiles = append(dltPyFiles, p)
+			}
 		}
 		return nil
 	})
 	if err != nil {
-		return false, err
+		return err
 	}
-	if configs == 0 {
+	if opts.Audit {
+		if !hasConfig {
+			return engine.RunASTGrep(embeddedASTRules, r, dltPyFiles...)
+		}
+		if !hasPy {
+			return nil
+		}
+		return engine.RunASTGrep(rulesFor(hasPipelines), r, target)
+	}
+	if !hasConfig {
 		r.Emit(diag.Diagnostic{
-			Path:     target,
-			RuleID:   "dlt/missing-config",
-			Severity: diag.SeverityError,
-			Message:  "missing .dlt/config.toml (required for dlthub_telemetry = false and load.delete_completed_jobs = true)",
-			Hint:     "Create .dlt/config.toml with [runtime] dlthub_telemetry = false and [load] delete_completed_jobs = true.",
+			Path:    target,
+			RuleID:  "dlt/missing-config",
+			Message: "missing .dlt/config.toml (required for dlthub_telemetry = false and load.delete_completed_jobs = true)",
+			Hint:    "Create .dlt/config.toml with [runtime] dlthub_telemetry = false and [load] delete_completed_jobs = true.",
 		})
-		return false, nil
 	}
-	return hasPipelines, nil
+	return checkRuntime(target, rulesFor(hasPipelines), opts, r)
+}
+
+func checkRuntime(target, rules string, opts lint.DirOptions, r *diag.Reporter) error {
+	// Resolve local state before starting any tools. An explicit path takes precedence.
+	pipelinesDir := opts.PipelinesDir
+	if envDir := os.Getenv("DLT_DATA_DIR"); pipelinesDir == "" && envDir != "" {
+		if candidate := filepath.Join(envDir, "pipelines"); engine.DirExists(candidate) {
+			pipelinesDir = candidate
+		}
+	}
+	if err := engine.RunASTGrep(rules, r, target); err != nil {
+		return err
+	}
+	if opts.ScanSecrets != nil {
+		if err := opts.ScanSecrets(target, r); err != nil {
+			return err
+		}
+	}
+	if pipelinesDir != "" {
+		if err := checkPipelines(pipelinesDir, r); err != nil {
+			return err
+		}
+	}
+	if opts.DuckDB != "" {
+		return checkDuckDBDevSchemas(opts.DuckDB, r)
+	}
+	return nil
 }
 
 func checkPipelines(pipelinesDir string, r *diag.Reporter) error {
@@ -360,38 +249,33 @@ var validRefreshModes = map[string]bool{
 	"drop_data":      true,
 }
 
-func checkMiseDevForFile(absDevPath string, r *diag.Reporter) {
+func checkMiseDevForFile(absDevPath string, names pipelineCache, r *diag.Reporter) {
 	dir := filepath.Dir(absDevPath)
 	// Match sibling .dlt/config.toml or immediate child <subproj>/.dlt/config.toml (e.g., el/.dlt/config.toml).
 	var configs []string
-	if cfg := filepath.Join(dir, ".dlt", "config.toml"); fileExists(cfg) {
+	if cfg := filepath.Join(dir, ".dlt", "config.toml"); engine.FileExists(cfg) {
 		configs = append(configs, cfg)
 	}
 	entries, err := os.ReadDir(dir)
 	if err == nil {
 		for _, e := range entries {
-			if e.IsDir() && !strings.HasPrefix(e.Name(), ".") && !engine.IsSkippedDir(e.Name()) {
+			if e.IsDir() && !engine.HiddenOrGenerated(e.Name()) {
 				subDir := filepath.Join(dir, e.Name())
-				if cfg := filepath.Join(subDir, ".dlt", "config.toml"); fileExists(cfg) && !fileExists(filepath.Join(subDir, "mise.dev.toml")) {
+				if cfg := filepath.Join(subDir, ".dlt", "config.toml"); engine.FileExists(cfg) && !engine.FileExists(filepath.Join(subDir, "mise.dev.toml")) {
 					configs = append(configs, cfg)
 				}
 			}
 		}
 	}
 	for _, cfg := range configs {
-		validateMiseDevRefresh(absDevPath, declaredPipelines(cfg), r)
+		validateMiseDevRefresh(absDevPath, names.forConfig(cfg), r)
 	}
-}
-
-func fileExists(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && !info.IsDir()
 }
 
 // checkMiseDevRefresh reports when a sibling or in-repo parent mise.dev.toml exists next to
 // a .dlt project (either declaring [pipelines.<name>] or setting DLT_* env vars) but lacks
 // valid PIPELINES__<NAME>__REFRESH = "drop_sources"|"drop_resources"|"drop_data" entries.
-func checkMiseDevRefresh(dltConfigPath, rootBound string, r *diag.Reporter) {
+func checkMiseDevRefresh(dltConfigPath, rootBound string, names []string, r *diag.Reporter) {
 	abs, err := filepath.Abs(dltConfigPath)
 	if err != nil {
 		return
@@ -402,17 +286,12 @@ func checkMiseDevRefresh(dltConfigPath, rootBound string, r *diag.Reporter) {
 	if parent != projectDir && engine.IsWithinDir(parent, rootBound) {
 		candidates = append(candidates, filepath.Join(parent, "mise.dev.toml"))
 	}
-	var devPath string
-	for _, c := range candidates {
-		if fileExists(c) {
-			devPath = c
-			break
+	for _, path := range candidates {
+		if engine.FileExists(path) {
+			validateMiseDevRefresh(path, names, r)
+			return
 		}
 	}
-	if devPath == "" {
-		return
-	}
-	validateMiseDevRefresh(devPath, declaredPipelines(abs), r)
 }
 
 func validateMiseDevRefresh(devPath string, pipelines []string, r *diag.Reporter) {
@@ -423,82 +302,70 @@ func validateMiseDevRefresh(devPath string, pipelines []string, r *diag.Reporter
 	doc, err := engine.DecodeTOML(cuecontext.New(), devPath, data)
 	if err != nil {
 		r.Emit(diag.Diagnostic{
-			Path:     devPath,
-			RuleID:   "dlt/mise-dev-invalid-toml",
-			Severity: diag.SeverityError,
-			Message:  fmt.Sprintf("invalid TOML: %v", err),
-			Hint:     "Fix the TOML syntax error in mise.dev.toml.",
+			Path:    devPath,
+			RuleID:  "dlt/mise-dev-invalid-toml",
+			Message: fmt.Sprintf("invalid TOML: %v", err),
+			Hint:    "Fix the TOML syntax error in mise.dev.toml.",
 		})
 		return
 	}
 	env := doc.LookupPath(cue.ParsePath("env"))
 	hasDLTEnv := false
-	refreshByPipe := map[string]string{}
+	valid := map[string]bool{}
 	var invalidKeys []string
-	if env.Exists() {
-		if it, err := env.Fields(); err == nil {
-			for it.Next() {
-				k := it.Selector().Unquoted()
-				if strings.HasPrefix(k, "DLT_") {
-					hasDLTEnv = true
-				}
-				if strings.HasPrefix(k, "PIPELINES__") && strings.HasSuffix(k, "__REFRESH") {
-					var pipe string
-					if len(k) > len("PIPELINES__")+len("__REFRESH") {
-						pipe = strings.TrimSuffix(strings.TrimPrefix(k, "PIPELINES__"), "__REFRESH")
-					}
-					val, _ := it.Value().String()
-					if pipe != "" && validRefreshModes[val] {
-						refreshByPipe[strings.ToUpper(pipe)] = val
-					} else {
-						invalidKeys = append(invalidKeys, k)
-					}
-				}
+	if it, err := env.Fields(); err == nil {
+		for it.Next() {
+			key := it.Selector().Unquoted()
+			hasDLTEnv = hasDLTEnv || strings.HasPrefix(key, "DLT_")
+			// Test both ends of the original key. In PIPELINES__REFRESH the
+			// delimiters overlap, so it is a candidate with an invalid name.
+			rest, ok := strings.CutPrefix(key, "PIPELINES__")
+			if !ok || !strings.HasSuffix(key, "__REFRESH") {
+				continue
 			}
+			pipe, ok := strings.CutSuffix(rest, "__REFRESH")
+			mode, _ := it.Value().String()
+			if !ok || pipe == "" || !validRefreshModes[mode] {
+				invalidKeys = append(invalidKeys, key)
+				continue
+			}
+			valid[strings.ToUpper(pipe)] = true
 		}
 	}
-	// If .dlt/config.toml declares no [pipelines.<name>] and mise.dev.toml has no DLT_* vars
-	// and no PIPELINES__*__REFRESH entries, treat mise.dev.toml as an unrelated dev overlay.
-	if len(pipelines) == 0 && !hasDLTEnv && len(invalidKeys) == 0 && len(refreshByPipe) == 0 {
-		return
-	}
-	emittedInvalid := false
 	if len(invalidKeys) > 0 {
 		r.Emit(diag.Diagnostic{
-			Path:     devPath,
-			RuleID:   "dlt/mise-dev-invalid-refresh",
-			Severity: diag.SeverityError,
-			Message:  fmt.Sprintf("invalid refresh setting (%s) in [env]; expected drop_sources, drop_resources, or drop_data", strings.Join(invalidKeys, ", ")),
-			Hint:     "Set each PIPELINES__<NAME>__REFRESH in mise.dev.toml [env] to 'drop_sources', 'drop_resources', or 'drop_data'.",
+			Path:    devPath,
+			RuleID:  "dlt/mise-dev-invalid-refresh",
+			Message: fmt.Sprintf("invalid refresh setting (%s) in [env]; expected drop_sources, drop_resources, or drop_data", strings.Join(invalidKeys, ", ")),
+			Hint:    "Set each PIPELINES__<NAME>__REFRESH in mise.dev.toml [env] to 'drop_sources', 'drop_resources', or 'drop_data'.",
 		})
-		emittedInvalid = true
 	}
 	if len(pipelines) > 0 {
 		var missing []string
 		for _, p := range pipelines {
 			key := strings.ToUpper(p)
-			if _, ok := refreshByPipe[key]; !ok {
+			if !valid[key] {
 				missing = append(missing, fmt.Sprintf("PIPELINES__%s__REFRESH", key))
 			}
 		}
 		if len(missing) > 0 {
 			r.Emit(diag.Diagnostic{
-				Path:     devPath,
-				RuleID:   "dlt/mise-dev-missing-refresh",
-				Severity: diag.SeverityError,
-				Message:  fmt.Sprintf("missing valid refresh setting (%s = \"drop_sources\") in [env] for dlt dev scratch runs", strings.Join(missing, ", ")),
-				Hint:     "Add PIPELINES__<NAME>__REFRESH = 'drop_sources' (or 'drop_resources' / 'drop_data') under [env] in mise.dev.toml for every declared pipeline.",
+				Path:    devPath,
+				RuleID:  "dlt/mise-dev-missing-refresh",
+				Message: fmt.Sprintf("missing valid refresh setting (%s = \"drop_sources\") in [env] for dlt dev scratch runs", strings.Join(missing, ", ")),
+				Hint:    "Add PIPELINES__<NAME>__REFRESH = 'drop_sources' (or 'drop_resources' / 'drop_data') under [env] in mise.dev.toml for every declared pipeline.",
 			})
 		}
 		return
 	}
-	if len(refreshByPipe) == 0 && !emittedInvalid {
+	// If .dlt/config.toml declares no [pipelines.<name>] and mise.dev.toml has no DLT_* vars
+	// and no PIPELINES__*__REFRESH entries, treat mise.dev.toml as an unrelated dev overlay.
+	if hasDLTEnv && len(valid) == 0 && len(invalidKeys) == 0 {
 		r.Emit(diag.Diagnostic{
-			Path:     devPath,
-			RuleID:   "dlt/mise-dev-missing-refresh",
-			Severity: diag.SeverityError,
-			Message:  "missing valid PIPELINES__<NAME>__REFRESH = \"drop_sources\" in [env] for dlt dev scratch runs",
-			Hint:     "Add PIPELINES__<NAME>__REFRESH = 'drop_sources' (or 'drop_resources' / 'drop_data') under [env] in mise.dev.toml.",
+			Path:    devPath,
+			RuleID:  "dlt/mise-dev-missing-refresh",
+			Message: "missing valid PIPELINES__<NAME>__REFRESH = \"drop_sources\" in [env] for dlt dev scratch runs",
+			Hint:    "Add PIPELINES__<NAME>__REFRESH = 'drop_sources' (or 'drop_resources' / 'drop_data') under [env] in mise.dev.toml.",
 		})
 	}
 }

@@ -3,9 +3,11 @@ package lint
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -38,6 +40,28 @@ func TestFindFastGateTask(t *testing.T) {
 			"Taskfile.yml":         "version: '3'\nincludes:\n  shared:\n    taskfile: ./taskfiles/shared.yml\n    flatten: true\n",
 			"taskfiles/shared.yml": "version: '3'\ntasks:\n  check:fast:\n    desc: Fast\n    cmds: [echo ok]\n",
 		}, true, false},
+		{"empty-task", map[string]string{"Taskfile.yml": "tasks:\n  check:fast:\n"}, true, false},
+		{"first-declaration", map[string]string{"Taskfile.yml": "tasks:\n  check:fast: echo ok\n  check:fast: {internal: true}\n"}, true, false},
+		{"alias-and-trimmed-bool", map[string]string{"Taskfile.yml": "base: &base {internal: ' tRuE '}\ntasks: {check:fast: *base}\n"}, true, true},
+		{"first-filename", map[string]string{"Taskfile.yml": "tasks: {}\n", "Taskfile.yaml": "tasks: {check:fast: echo ok}\n"}, false, false},
+		{"malformed-primary", map[string]string{"Taskfile.yml": "tasks: [", "taskfile.yaml": "tasks: {check:fast: echo ok}\n"}, false, false},
+		{"internal-directory-include", map[string]string{
+			"Taskfile.yml":      "def: &local {taskfile: ./ops, internal: true}\nincludes: {check: *local}\n",
+			"ops/taskfile.yaml": "tasks: {fast: echo ok}\n",
+		}, true, true},
+		{"no-recursion", map[string]string{
+			"Taskfile.yml": "includes: {check: one.yml}\n",
+			"one.yml":      "includes: {nested: {taskfile: two.yml, flatten: true}}\n",
+			"two.yml":      "tasks: {fast: echo ok}\n",
+		}, false, false},
+		{"unrelated-namespace", map[string]string{
+			"Taskfile.yml": "includes: {other: one.yml}\n",
+			"one.yml":      "tasks: {check:fast: echo ok}\n",
+		}, false, false},
+		{"bad-include", map[string]string{
+			"Taskfile.yml": "includes: {check: one.yml}\n",
+			"one.yml":      "tasks: [",
+		}, false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -97,8 +121,45 @@ func TestCapFastGateOutput(t *testing.T) {
 	if n, err := lb.Write([]byte("67890abcde")); err != nil || n != 10 {
 		t.Fatalf("overflow Write must return full len(p), nil: n=%d err=%v", n, err)
 	}
-	raw, readTrunc := lb.snapshot()
+	raw, readTrunc := lb.buf.Bytes(), lb.truncated
 	if string(raw) != "12345678" || !readTrunc || !strings.Contains(capFastGateOutput(raw, readTrunc), "truncated") {
-		t.Fatalf("limitedBuffer snapshot mismatch: raw=%q readTrunc=%v", string(raw), readTrunc)
+		t.Fatalf("limitedBuffer mismatch: raw=%q readTrunc=%v", string(raw), readTrunc)
+	}
+}
+
+func TestLimitedBufferAtCapacity(t *testing.T) {
+	b := &limitedBuffer{max: 8}
+	for i, s := range []string{"12345678", "", "more", "still draining"} {
+		n, err := b.Write([]byte(s))
+		if n != len(s) || err != nil || b.buf.String() != "12345678" || b.truncated != (i >= 2) {
+			t.Fatalf("write %d: n=%d err=%v retained=%q truncated=%v", i, n, err, b.buf.String(), b.truncated)
+		}
+	}
+}
+
+func TestLimitedBufferSharedCommandStreams(t *testing.T) {
+	b := &limitedBuffer{max: fastGateReadCapBytes}
+	cmd := exec.Command("sh", "-c", `
+  (i=0; while [ "$i" -lt 1000 ]; do printf o; i=$((i+1)); done) &
+  (i=0; while [ "$i" -lt 1000 ]; do printf e >&2; i=$((i+1)); done) &
+  wait
+ `)
+	cmd.Stdout, cmd.Stderr = b, b
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	got := b.buf.String()
+	if b.truncated || len(got) != 2000 || strings.Count(got, "o") != 1000 || strings.Count(got, "e") != 1000 {
+		t.Fatalf("combined streams: %d bytes, truncated=%v", len(got), b.truncated)
+	}
+}
+
+func TestInvalidFastGateTimeout(t *testing.T) {
+	for _, value := range []string{"bad", "0s", "-1ms"} {
+		t.Setenv("PLUMB_FAST_GATE_TIMEOUT", value)
+		var stderr strings.Builder
+		if got := resolveFastGateTimeout(&stderr); got != 15*time.Second || !strings.Contains(stderr.String(), "ignoring invalid PLUMB_FAST_GATE_TIMEOUT") {
+			t.Fatalf("%q: timeout=%s stderr=%q", value, got, stderr.String())
+		}
 	}
 }

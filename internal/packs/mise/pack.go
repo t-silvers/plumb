@@ -2,11 +2,8 @@ package mise
 
 import (
 	_ "embed"
-	"flag"
 	"fmt"
-	"io"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -20,84 +17,47 @@ var configCUE string
 
 var configRules = engine.NewCUESchema("mise-config.cue", configCUE)
 
-type Pack struct{}
-
-func New() Pack { return Pack{} }
-
-func (Pack) Name() string            { return "mise" }
-func (Pack) Summary() string         { return "Check committed mise*.toml configs" }
-func (Pack) Tools() []lint.ToolCheck { return nil }
-
-var _ lint.AuditPack = Pack{}
-
-func (Pack) AuditDir(dir string, r *diag.Reporter) (bool, error) {
-	files, err := committedMiseFiles(dir)
-	if err != nil || len(files) == 0 {
-		return false, err
-	}
-	seenDirs := map[string]bool{}
-	for _, f := range files {
-		if err := configRules.Validate(f, r); err != nil {
-			return true, err
-		}
-		d := filepath.Dir(f)
-		if !seenDirs[d] {
-			seenDirs[d] = true
-			checkLocalGitignore(d, r)
-		}
-	}
-	return true, nil
+var Pack = lint.Pack{
+	Name:       "mise",
+	Summary:    "Check committed mise*.toml configs",
+	Multiple:   true,
+	CheckDir:   checkDir,
+	CheckFiles: lint.EachFile(checkFile),
 }
 
-func (Pack) CheckFile(path string, r *diag.Reporter) error {
+func checkDir(target string, opts lint.DirOptions, r *diag.Reporter) error {
+	files, err := committedMiseFiles(target)
+	if err != nil {
+		return err
+	}
+	// Audit interleaves ignore findings with validation. Direct runs report them last.
+	seen := map[string]bool{}
+	var dirs []string
+	for _, f := range files {
+		if err := configRules.Validate(f, r); err != nil {
+			return err
+		}
+		dir := filepath.Dir(f)
+		if !seen[dir] {
+			seen[dir] = true
+			if opts.Audit {
+				checkLocalGitignore(dir, r)
+			} else {
+				dirs = append(dirs, dir)
+			}
+		}
+	}
+	for _, dir := range dirs {
+		checkLocalGitignore(dir, r)
+	}
+	return nil
+}
+
+func checkFile(path string, r *diag.Reporter) error {
 	if !isCommittedMiseFile(filepath.Base(path)) {
 		return nil
 	}
 	return configRules.Validate(path, r)
-}
-
-func (Pack) Run(args []string, r *diag.Reporter, errOut io.Writer) error {
-	flags := flag.NewFlagSet("plumb mise", flag.ContinueOnError)
-	if err := lint.ParseFlags(flags, args, errOut); err != nil {
-		return err
-	}
-	targets := flags.Args()
-	if len(targets) == 0 {
-		targets = []string{"."}
-	}
-
-	for _, t := range targets {
-		info, err := os.Stat(t)
-		if err != nil {
-			return fmt.Errorf("path not found: %s", t)
-		}
-		var files []string
-		if info.IsDir() {
-			files, err = committedMiseFiles(t)
-			if err != nil {
-				return err
-			}
-		} else if isCommittedMiseFile(filepath.Base(t)) {
-			files = []string{t}
-		}
-		for _, f := range files {
-			if err := configRules.Validate(f, r); err != nil {
-				return err
-			}
-		}
-		if info.IsDir() && len(files) > 0 {
-			seenDirs := map[string]bool{}
-			for _, f := range files {
-				dir := filepath.Dir(f)
-				if seenDirs[dir] {
-					continue
-				}
-				seenDirs[dir] = true
-				checkLocalGitignore(dir, r)
-			}
-		}
-	}
-	return nil
 }
 
 func checkLocalGitignore(root string, r *diag.Reporter) {
@@ -112,11 +72,10 @@ func checkLocalGitignore(root string, r *diag.Reporter) {
 		return
 	}
 	r.Emit(diag.Diagnostic{
-		Path:     root,
-		RuleID:   "mise/local-gitignore",
-		Severity: diag.SeverityError,
-		Message:  fmt.Sprintf("committed .gitignore does not ignore %s", strings.Join(missing, ", ")),
-		Hint:     "Add 'mise.local.toml' and 'mise.*.local.toml' to the repository's committed .gitignore so local/dev/prod/inspect overrides are never committed.",
+		Path:    root,
+		RuleID:  "mise/local-gitignore",
+		Message: fmt.Sprintf("committed .gitignore does not ignore %s", strings.Join(missing, ", ")),
+		Hint:    "Add 'mise.local.toml' and 'mise.*.local.toml' to the repository's committed .gitignore so local/dev/prod/inspect overrides are never committed.",
 	})
 }
 
@@ -129,16 +88,7 @@ func isCommittedMiseFile(name string) bool {
 
 func committedMiseFiles(root string) ([]string, error) {
 	var out []string
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			if p != root && (strings.HasPrefix(d.Name(), ".") || engine.IsSkippedDir(d.Name())) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
+	err := engine.WalkFiles(root, engine.HiddenOrGenerated, func(p string, d fs.DirEntry) error {
 		if isCommittedMiseFile(d.Name()) {
 			out = append(out, p)
 		}

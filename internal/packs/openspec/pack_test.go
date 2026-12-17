@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/t-silvers/plumb/internal/diag"
+	"github.com/t-silvers/plumb/internal/lint"
 	"github.com/t-silvers/plumb/internal/packs/openspec"
 )
 
@@ -54,9 +55,9 @@ func TestOpenSpecPackCleanAndFindings(t *testing.T) {
 	writeFile(t, filepath.Join(clean, "openspec", "config.yaml"), "schema: spec-driven\ncontext: |\n  Local pipeline contracts.\n")
 	writeFile(t, filepath.Join(clean, "Taskfile.yml"), "version: '3'\ntasks:\n  check:\n    cmds:\n      - openspec validate --all --strict\n")
 
-	pack := openspec.New()
+	pack := openspec.Pack
 	r := diag.NewReporter()
-	err := pack.Run([]string{clean}, r, nil)
+	err := pack.RunTargets([]string{clean}, lint.DirOptions{}, r)
 	if err != nil || r.HasErrors() || len(r.Diagnostics()) > 0 {
 		t.Fatalf("expected clean openspec repo: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
@@ -67,7 +68,7 @@ func TestOpenSpecPackCleanAndFindings(t *testing.T) {
 	writeFile(t, filepath.Join(bad, "Taskfile.yml"), "version: '3'\ntasks:\n  lint:\n    cmds:\n      - pytest\n  check:\n    cmds:\n      - task: lint\n")
 
 	r = diag.NewReporter()
-	err = pack.Run([]string{bad}, r, nil)
+	err = pack.RunTargets([]string{bad}, lint.DirOptions{}, r)
 	if err != nil || !r.HasErrors() {
 		t.Fatalf("expected openspec findings: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
@@ -88,7 +89,7 @@ func TestOpenSpecPackCleanAndFindings(t *testing.T) {
 	writeFile(t, filepath.Join(missingReq, "openspec", "config.yaml"), "context: Project rules\n")
 	writeFile(t, filepath.Join(missingReq, "Taskfile.yml"), "version: '3'\n")
 	r = diag.NewReporter()
-	err = pack.Run([]string{missingReq}, r, nil)
+	err = pack.RunTargets([]string{missingReq}, lint.DirOptions{}, r)
 	if err != nil || !r.HasErrors() {
 		t.Fatalf("expected missing schema/tasks findings: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
@@ -102,7 +103,7 @@ func TestOpenSpecPackCleanAndFindings(t *testing.T) {
 	writeFile(t, filepath.Join(badCmds, "openspec", "config.yaml"), "schema: spec-driven\ncontext: Valid\n")
 	writeFile(t, filepath.Join(badCmds, "Taskfile.yml"), "version: '3'\ntasks:\n  check:\n    cmds: openspec validate --all --strict\n")
 	r = diag.NewReporter()
-	err = pack.Run([]string{badCmds}, r, nil)
+	err = pack.RunTargets([]string{badCmds}, lint.DirOptions{}, r)
 	if err != nil || !r.HasErrors() || hasRule(r, "openspec/taskfile-tasks-required") {
 		t.Fatalf("non-list cmds must not misattribute to openspec/taskfile-tasks-required: err=%v out=%q", err, r.String())
 	}
@@ -112,14 +113,14 @@ func TestOpenSpecPackCleanAndFindings(t *testing.T) {
 	none := t.TempDir()
 	writeFile(t, filepath.Join(none, "Taskfile.yml"), "version: '3'\n")
 	r = diag.NewReporter()
-	err = pack.Run([]string{none}, r, nil)
+	err = pack.RunTargets([]string{none}, lint.DirOptions{}, r)
 	if err != nil || r.HasErrors() {
 		t.Fatalf("expected non-openspec dir to pass: hasErr=%v err=%v out=%q", r.HasErrors(), err, r.String())
 	}
 }
 
 func TestOpenSpecTaskfileShorthandTasks(t *testing.T) {
-	pack := openspec.New()
+	pack := openspec.Pack
 
 	// String shorthand alongside struct tasks, and string shorthand satisfying strict validation.
 	strShorthand := t.TempDir()
@@ -130,7 +131,7 @@ tasks:
   lint:specs: openspec validate --all --strict
 `)
 	r := diag.NewReporter()
-	if err := pack.Run([]string{strShorthand}, r, nil); err != nil || r.HasErrors() || len(r.Diagnostics()) > 0 {
+	if err := pack.RunTargets([]string{strShorthand}, lint.DirOptions{}, r); err != nil || r.HasErrors() || len(r.Diagnostics()) > 0 {
 		t.Fatalf("string shorthand tasks should pass cleanly: err=%v out=%q", err, r.String())
 	}
 
@@ -145,7 +146,7 @@ tasks:
     - cmd: openspec validate --all --strict
 `)
 	r = diag.NewReporter()
-	if err := pack.Run([]string{listShorthand}, r, nil); err != nil || r.HasErrors() || len(r.Diagnostics()) > 0 {
+	if err := pack.RunTargets([]string{listShorthand}, lint.DirOptions{}, r); err != nil || r.HasErrors() || len(r.Diagnostics()) > 0 {
 		t.Fatalf("list shorthand tasks should pass cleanly: err=%v out=%q", err, r.String())
 	}
 
@@ -160,7 +161,7 @@ tasks:
     cmd: openspec validate --all --strict
 `)
 	r = diag.NewReporter()
-	if err := pack.Run([]string{singularCmd}, r, nil); err != nil || r.HasErrors() || len(r.Diagnostics()) > 0 {
+	if err := pack.RunTargets([]string{singularCmd}, lint.DirOptions{}, r); err != nil || r.HasErrors() || len(r.Diagnostics()) > 0 {
 		t.Fatalf("singular struct cmd should pass cleanly: err=%v out=%q", err, r.String())
 	}
 
@@ -174,7 +175,7 @@ tasks:
     - echo ok
 `)
 	r = diag.NewReporter()
-	if err := pack.Run([]string{missingStrict}, r, nil); err != nil || !r.HasErrors() || !hasRule(r, "openspec/taskfile-validate-strict") {
+	if err := pack.RunTargets([]string{missingStrict}, lint.DirOptions{}, r); err != nil || !r.HasErrors() || !hasRule(r, "openspec/taskfile-validate-strict") {
 		t.Fatalf("expected openspec/taskfile-validate-strict for shorthand tasks missing validation: err=%v out=%q", err, r.String())
 	}
 	assertRulesAndHints(t, r)
@@ -184,7 +185,7 @@ tasks:
 	writeFile(t, filepath.Join(malformed, "openspec", "config.yaml"), "schema: spec-driven\ncontext: Malformed task\n")
 	writeFile(t, filepath.Join(malformed, "Taskfile.yml"), "version: '3'\ntasks:\n  bad: 123\n")
 	r = diag.NewReporter()
-	if err := pack.Run([]string{malformed}, r, nil); err != nil || !r.HasErrors() || hasRule(r, "openspec/taskfile-tasks-required") {
+	if err := pack.RunTargets([]string{malformed}, lint.DirOptions{}, r); err != nil || !r.HasErrors() || hasRule(r, "openspec/taskfile-tasks-required") {
 		t.Fatalf("malformed task value must not misattribute to openspec/taskfile-tasks-required: err=%v out=%q", err, r.String())
 	}
 	assertRulesAndHints(t, r)
@@ -194,7 +195,7 @@ func TestOpenSpecGitignoredSkippedAndTrackedEnforced(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")
 	}
-	pack := openspec.New()
+	pack := openspec.Pack
 
 	// Repo where openspec/ is gitignored: both CheckFile and Run skip invalid openspec/ and Taskfile.yml.
 	ignoredRepo := t.TempDir()
@@ -206,15 +207,15 @@ func TestOpenSpecGitignoredSkippedAndTrackedEnforced(t *testing.T) {
 	ignoredTF := writeFile(t, filepath.Join(ignoredRepo, "Taskfile.yml"), "version: '3'\ntasks:\n  lint: echo ok\n")
 
 	r := diag.NewReporter()
-	if err := pack.CheckFile(ignoredCfg, r); err != nil || r.HasErrors() || len(r.Diagnostics()) > 0 {
+	if err := pack.CheckFiles([]string{ignoredCfg}, lint.DiffContext{}, r); err != nil || r.HasErrors() || len(r.Diagnostics()) > 0 {
 		t.Fatalf("CheckFile(openspec/config.yaml) should skip gitignored openspec/: err=%v out=%q", err, r.String())
 	}
 	r = diag.NewReporter()
-	if err := pack.CheckFile(ignoredTF, r); err != nil || r.HasErrors() || len(r.Diagnostics()) > 0 {
+	if err := pack.CheckFiles([]string{ignoredTF}, lint.DiffContext{}, r); err != nil || r.HasErrors() || len(r.Diagnostics()) > 0 {
 		t.Fatalf("CheckFile(Taskfile.yml) should skip gitignored openspec/: err=%v out=%q", err, r.String())
 	}
 	r = diag.NewReporter()
-	if err := pack.Run([]string{ignoredRepo}, r, nil); err != nil || r.HasErrors() || len(r.Diagnostics()) > 0 {
+	if err := pack.RunTargets([]string{ignoredRepo}, lint.DirOptions{}, r); err != nil || r.HasErrors() || len(r.Diagnostics()) > 0 {
 		t.Fatalf("Run(dir) should skip gitignored openspec/: err=%v out=%q", err, r.String())
 	}
 
@@ -228,15 +229,15 @@ func TestOpenSpecGitignoredSkippedAndTrackedEnforced(t *testing.T) {
 	trackedTF := writeFile(t, filepath.Join(trackedRepo, "Taskfile.yml"), "version: '3'\ntasks:\n  lint: echo ok\n")
 
 	r = diag.NewReporter()
-	if err := pack.CheckFile(trackedCfg, r); err != nil || !r.HasErrors() || !hasRule(r, "openspec/context-or-rules") {
+	if err := pack.CheckFiles([]string{trackedCfg}, lint.DiffContext{}, r); err != nil || !r.HasErrors() || !hasRule(r, "openspec/context-or-rules") {
 		t.Fatalf("CheckFile(openspec/config.yaml) must enforce tracked openspec/: err=%v out=%q", err, r.String())
 	}
 	r = diag.NewReporter()
-	if err := pack.CheckFile(trackedTF, r); err != nil || !r.HasErrors() || !hasRule(r, "openspec/taskfile-validate-strict") {
+	if err := pack.CheckFiles([]string{trackedTF}, lint.DiffContext{}, r); err != nil || !r.HasErrors() || !hasRule(r, "openspec/taskfile-validate-strict") {
 		t.Fatalf("CheckFile(Taskfile.yml) must enforce tracked openspec/: err=%v out=%q", err, r.String())
 	}
 	r = diag.NewReporter()
-	if err := pack.Run([]string{trackedRepo}, r, nil); err != nil || !r.HasErrors() || !hasRule(r, "openspec/context-or-rules") || !hasRule(r, "openspec/taskfile-validate-strict") {
+	if err := pack.RunTargets([]string{trackedRepo}, lint.DirOptions{}, r); err != nil || !r.HasErrors() || !hasRule(r, "openspec/context-or-rules") || !hasRule(r, "openspec/taskfile-validate-strict") {
 		t.Fatalf("Run(dir) must enforce tracked openspec/: err=%v out=%q", err, r.String())
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/t-silvers/plumb/internal/diag"
+	"github.com/t-silvers/plumb/internal/taskyaml"
 )
 
 var (
@@ -52,54 +53,8 @@ func orderMap(keys ...string) map[string]int {
 	return m
 }
 
-type mapPair struct{ key, val *yaml.Node }
-
-func documentMapping(doc *yaml.Node) *yaml.Node {
-	if doc == nil || doc.Kind == 0 {
-		return nil
-	}
-	n := doc
-	if n.Kind == yaml.DocumentNode && len(n.Content) > 0 {
-		n = n.Content[0]
-	}
-	if n = derefAlias(n); n != nil && n.Kind == yaml.MappingNode {
-		return n
-	}
-	return nil
-}
-
-func derefAlias(n *yaml.Node) *yaml.Node {
-	for seen := 0; n != nil && n.Kind == yaml.AliasNode && n.Alias != nil && seen < 16; seen++ {
-		n = n.Alias
-	}
-	return n
-}
-
-func orderedMapPairs(m *yaml.Node) []mapPair {
-	if m = derefAlias(m); m == nil || m.Kind != yaml.MappingNode {
-		return nil
-	}
-	pairs := make([]mapPair, 0, len(m.Content)/2)
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		pairs = append(pairs, mapPair{m.Content[i], m.Content[i+1]})
-	}
-	return pairs
-}
-
-func mapVal(m *yaml.Node, key string) *yaml.Node {
-	if m = derefAlias(m); m == nil || m.Kind != yaml.MappingNode {
-		return nil
-	}
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value == key {
-			return derefAlias(m.Content[i+1])
-		}
-	}
-	return nil
-}
-
 func seqItems(n *yaml.Node) []*yaml.Node {
-	if n = derefAlias(n); n == nil {
+	if n = taskyaml.Deref(n); n == nil {
 		return nil
 	}
 	if n.Kind == yaml.SequenceNode {
@@ -136,7 +91,7 @@ type analyzer struct {
 func (a *analyzer) emitErr(n *yaml.Node, lineOff int, rule, msg, hint string) {
 	a.r.Emit(diag.Diagnostic{
 		Path: a.path, Line: scalarLine(n, lineOff), Col: n.Column,
-		RuleID: rule, Severity: diag.SeverityError, Message: msg, Hint: hint,
+		RuleID: rule, Message: msg, Hint: hint,
 	})
 }
 
@@ -153,33 +108,33 @@ func analyzeTaskfile(displayPath string, root *yaml.Node, isIncluded bool, r *di
 		a.checkIncludedGlobalLeak(root)
 	}
 	a.checkFieldOrder(root, rootFieldOrder, "root", "")
-	a.checkSetPipefail(mapVal(root, "set"), "root", "", nil)
-	a.checkVarsBlock(mapVal(root, "vars"), false)
-	for _, inc := range orderedMapPairs(mapVal(root, "includes")) {
-		a.checkVarsBlock(mapVal(inc.val, "vars"), false)
+	a.checkSetPipefail(taskyaml.Lookup(root, "set"), "root", "", nil)
+	a.checkVarsBlock(taskyaml.Lookup(root, "vars"), false)
+	for _, inc := range taskyaml.Pairs(taskyaml.Lookup(root, "includes")) {
+		a.checkVarsBlock(taskyaml.Lookup(inc, "vars"), false)
 	}
-	a.checkTasks(mapVal(root, "tasks"))
-	a.checkDocumentScalars(root, false, false)
+	a.checkTasks(taskyaml.Lookup(root, "tasks"))
+	walkScalarsNoAlias(root, scalarContext{}, a.checkScalarStyle)
 }
 
 // --- Rule 5: taskfile/included-file-global-leak ---
 
 func (a *analyzer) checkIncludedGlobalLeak(root *yaml.Node) {
-	for _, p := range orderedMapPairs(root) {
-		if isEmptyNode(derefAlias(p.val)) {
+	for key, value := range taskyaml.Pairs(root) {
+		if isEmptyNode(taskyaml.Deref(value)) {
 			continue
 		}
-		switch p.key.Value {
+		switch key.Value {
 		case "dotenv":
-			a.emitErr(p.key, -1, "taskfile/included-file-global-leak",
+			a.emitErr(key, -1, "taskfile/included-file-global-leak",
 				`top-level "dotenv" is forbidden in included Taskfiles (fails at Go Task load time)`,
 				`Move file-level "dotenv:" to root Taskfile.yml, or declare "dotenv:" at the task level inside this included Taskfile.`)
 		case "env":
-			a.emitErr(p.key, -1, "taskfile/included-file-global-leak",
+			a.emitErr(key, -1, "taskfile/included-file-global-leak",
 				`top-level "env" in included Taskfile leaks globally across sibling includes`,
 				`Move "env:" onto the specific tasks that need it (or to root Taskfile.yml if genuinely global).`)
 		case "vars":
-			a.emitAdv(p.key, -1, "taskfile/included-file-global-leak",
+			a.emitAdv(key, -1, "taskfile/included-file-global-leak",
 				`top-level "vars" in included Taskfile merges into shared global scope across all includes`,
 				`Prefer task-level "vars:" to keep variables local, or prefix shared names uniquely for this module.`)
 		}
@@ -195,8 +150,8 @@ func (a *analyzer) checkTasks(tasksNode *yaml.Node) {
 	}
 	var seenWildcards []wildcardDecl
 
-	for _, pair := range orderedMapPairs(tasksNode) {
-		taskKey, taskVal := pair.key, derefAlias(pair.val)
+	for taskKey, value := range taskyaml.Pairs(tasksNode) {
+		taskVal := taskyaml.Deref(value)
 		taskName := taskKey.Value
 
 		if !taskNameRE.MatchString(taskName) {
@@ -243,30 +198,30 @@ func (a *analyzer) checkTasks(tasksNode *yaml.Node) {
 		if taskName == "check:fast" {
 			a.checkFastGateTask(taskKey, taskVal)
 		}
-		a.checkSetPipefail(mapVal(taskVal, "set"), "task", taskName, nil)
-		a.checkVarsBlock(mapVal(taskVal, "vars"), isWildcard)
-		a.checkRequiresVars(mapVal(taskVal, "requires"), isWildcard)
+		a.checkSetPipefail(taskyaml.Lookup(taskVal, "set"), "task", taskName, nil)
+		a.checkVarsBlock(taskyaml.Lookup(taskVal, "vars"), isWildcard)
+		a.checkRequiresVars(taskyaml.Lookup(taskVal, "requires"), isWildcard)
 		if !isWildcard {
 			a.checkNonWildcardMatchRefs(taskVal, taskName)
 		}
-		a.checkShellScalar(mapVal(taskVal, "if"), "if", true)
-		for _, item := range seqItems(mapVal(taskVal, "status")) {
+		a.checkShellScalar(taskyaml.Lookup(taskVal, "if"), "if", true)
+		for _, item := range seqItems(taskyaml.Lookup(taskVal, "status")) {
 			a.checkShellScalar(item, "status", true)
 		}
-		for _, item := range seqItems(mapVal(taskVal, "preconditions")) {
-			if item = derefAlias(item); item != nil && item.Kind == yaml.MappingNode {
-				a.checkShellScalar(mapVal(item, "sh"), "preconditions", true)
+		for _, item := range seqItems(taskyaml.Lookup(taskVal, "preconditions")) {
+			if item = taskyaml.Deref(item); item != nil && item.Kind == yaml.MappingNode {
+				a.checkShellScalar(taskyaml.Lookup(item, "sh"), "preconditions", true)
 			} else {
 				a.checkShellScalar(item, "preconditions", true)
 			}
 		}
-		for _, dep := range seqItems(mapVal(taskVal, "deps")) {
-			a.checkVarsBlock(mapVal(dep, "vars"), isWildcard)
+		for _, dep := range seqItems(taskyaml.Lookup(taskVal, "deps")) {
+			a.checkVarsBlock(taskyaml.Lookup(dep, "vars"), isWildcard)
 		}
-		if cmdVal := mapVal(taskVal, "cmd"); cmdVal != nil {
+		if cmdVal := taskyaml.Lookup(taskVal, "cmd"); cmdVal != nil {
 			a.checkCmdEntry(cmdVal, taskName, isWildcard)
 		}
-		for _, entry := range seqItems(mapVal(taskVal, "cmds")) {
+		for _, entry := range seqItems(taskyaml.Lookup(taskVal, "cmds")) {
 			a.checkCmdEntry(entry, taskName, isWildcard)
 		}
 	}
@@ -288,22 +243,22 @@ func (a *analyzer) checkDeclaredVarName(node *yaml.Node, varName, source string,
 }
 
 func (a *analyzer) checkVarsBlock(varsNode *yaml.Node, isWildcard bool) {
-	for _, p := range orderedMapPairs(varsNode) {
-		a.checkDeclaredVarName(p.key, p.key.Value, "declared variable", isWildcard)
-		if sh := mapVal(p.val, "sh"); sh != nil && sh.Kind == yaml.ScalarNode {
-			a.checkNegatedPipe(sh, parseShell(sh.Value), "vars."+p.key.Value+".sh")
+	for key, value := range taskyaml.Pairs(varsNode) {
+		a.checkDeclaredVarName(key, key.Value, "declared variable", isWildcard)
+		if sh := taskyaml.Lookup(value, "sh"); sh != nil && sh.Kind == yaml.ScalarNode {
+			a.checkNegatedPipe(sh, parseShell(sh.Value), "vars."+key.Value+".sh")
 		}
 	}
 }
 
 func (a *analyzer) checkRequiresVars(reqNode *yaml.Node, isWildcard bool) {
-	for _, item := range seqItems(mapVal(reqNode, "vars")) {
-		if item = derefAlias(item); item == nil {
+	for _, item := range seqItems(taskyaml.Lookup(reqNode, "vars")) {
+		if item = taskyaml.Deref(item); item == nil {
 			continue
 		}
 		if item.Kind == yaml.ScalarNode {
 			a.checkDeclaredVarName(item, item.Value, "requires.vars entry", isWildcard)
-		} else if name := mapVal(item, "name"); name != nil && name.Kind == yaml.ScalarNode {
+		} else if name := taskyaml.Lookup(item, "name"); name != nil && name.Kind == yaml.ScalarNode {
 			a.checkDeclaredVarName(name, name.Value, "requires.vars entry", isWildcard)
 		}
 	}
@@ -311,11 +266,11 @@ func (a *analyzer) checkRequiresVars(reqNode *yaml.Node, isWildcard bool) {
 
 func (a *analyzer) checkNonWildcardMatchRefs(node *yaml.Node, taskName string) {
 	const hint = `".MATCH" is only populated on wildcard tasks (task names or aliases containing '*'); use an explicit variable or add a wildcard pattern.`
-	walkScalarsNoAlias(node, "", func(n *yaml.Node, parentKey string) {
+	walkScalarsNoAlias(node, scalarContext{}, func(n *yaml.Node, ctx scalarContext) {
 		if !strings.Contains(n.Value, ".MATCH") {
 			return
 		}
-		if parentKey == "ref" && exprRefsMatch(n.Value) {
+		if ctx.parentKey == "ref" && exprRefsMatch(n.Value) {
 			a.emitErr(n, -1, "taskfile/builtin-var-collision",
 				fmt.Sprintf(`non-wildcard task %q references ".MATCH" in ref expression`, taskName),
 				hint)
@@ -333,22 +288,30 @@ func (a *analyzer) checkNonWildcardMatchRefs(node *yaml.Node, taskName string) {
 	})
 }
 
-func walkScalarsNoAlias(n *yaml.Node, parentKey string, fn func(*yaml.Node, string)) {
+type scalarContext struct {
+	parentKey     string
+	inFlow, isKey bool
+}
+
+// Flow style is inherited, but a mapping key such as ref owns only its immediate value.
+// Visit aliases only at their original declaration, in document order.
+func walkScalarsNoAlias(n *yaml.Node, ctx scalarContext, visit func(*yaml.Node, scalarContext)) {
 	if n == nil || n.Kind == yaml.AliasNode {
 		return
 	}
+	flow := ctx.inFlow || n.Style&yaml.FlowStyle != 0
 	switch n.Kind {
 	case yaml.MappingNode:
-		for i := 0; i+1 < len(n.Content); i += 2 {
-			walkScalarsNoAlias(n.Content[i], "", fn)
-			walkScalarsNoAlias(n.Content[i+1], n.Content[i].Value, fn)
+		for key, value := range taskyaml.Pairs(n) {
+			walkScalarsNoAlias(key, scalarContext{inFlow: flow, isKey: true}, visit)
+			walkScalarsNoAlias(value, scalarContext{inFlow: flow, parentKey: key.Value}, visit)
 		}
 	case yaml.SequenceNode, yaml.DocumentNode:
-		for _, c := range n.Content {
-			walkScalarsNoAlias(c, "", fn)
+		for _, child := range n.Content {
+			walkScalarsNoAlias(child, scalarContext{inFlow: flow}, visit)
 		}
 	case yaml.ScalarNode:
-		fn(n, parentKey)
+		visit(n, ctx)
 	}
 }
 
@@ -388,7 +351,7 @@ func isIdentChar(c byte) bool {
 // --- Rules 3, 6 & 10 (command-level): shell checks ---
 
 func (a *analyzer) checkCmdEntry(entry *yaml.Node, taskName string, isWildcard bool) {
-	if entry = derefAlias(entry); entry == nil {
+	if entry = taskyaml.Deref(entry); entry == nil {
 		return
 	}
 	if entry.Kind == yaml.ScalarNode {
@@ -398,22 +361,22 @@ func (a *analyzer) checkCmdEntry(entry *yaml.Node, taskName string, isWildcard b
 	if entry.Kind != yaml.MappingNode {
 		return
 	}
-	cmdVal := mapVal(entry, "cmd")
+	cmdVal := taskyaml.Lookup(entry, "cmd")
 	a.checkShellScalar(cmdVal, "cmds", false)
-	if deferVal := mapVal(entry, "defer"); deferVal != nil {
+	if deferVal := taskyaml.Lookup(entry, "defer"); deferVal != nil {
 		if deferVal.Kind == yaml.ScalarNode {
 			a.checkShellScalar(deferVal, "defer", false)
 		} else {
-			a.checkVarsBlock(mapVal(deferVal, "vars"), isWildcard)
+			a.checkVarsBlock(taskyaml.Lookup(deferVal, "vars"), isWildcard)
 		}
 	}
-	a.checkShellScalar(mapVal(entry, "if"), "if", true)
-	a.checkVarsBlock(mapVal(entry, "vars"), isWildcard)
-	a.checkSetPipefail(mapVal(entry, "set"), "cmd", taskName, cmdVal)
+	a.checkShellScalar(taskyaml.Lookup(entry, "if"), "if", true)
+	a.checkVarsBlock(taskyaml.Lookup(entry, "vars"), isWildcard)
+	a.checkSetPipefail(taskyaml.Lookup(entry, "set"), "cmd", taskName, cmdVal)
 }
 
 func (a *analyzer) checkShellScalar(node *yaml.Node, field string, checkDevNull bool) {
-	if node = derefAlias(node); node == nil || node.Kind != yaml.ScalarNode {
+	if node = taskyaml.Deref(node); node == nil || node.Kind != yaml.ScalarNode {
 		return
 	}
 	parsed := parseShell(node.Value)
@@ -447,8 +410,8 @@ func taskWildcardPatterns(taskKey, taskVal *yaml.Node) []taskPattern {
 	if strings.Contains(taskKey.Value, "*") {
 		out = append(out, taskPattern{taskKey.Value, taskKey})
 	}
-	for _, item := range seqItems(mapVal(taskVal, "aliases")) {
-		if item = derefAlias(item); item != nil && item.Kind == yaml.ScalarNode && strings.Contains(item.Value, "*") {
+	for _, item := range seqItems(taskyaml.Lookup(taskVal, "aliases")) {
+		if item = taskyaml.Deref(item); item != nil && item.Kind == yaml.ScalarNode && strings.Contains(item.Value, "*") {
 			out = append(out, taskPattern{item.Value, item})
 		}
 	}
@@ -489,41 +452,21 @@ func globSubsumes(broader, narrower string) bool {
 
 // --- Rules 7 & 8: unnecessary-single-quotes & spaced-go-template ---
 
-func (a *analyzer) checkDocumentScalars(n *yaml.Node, inFlow, isKey bool) {
-	if n == nil || n.Kind == yaml.AliasNode {
-		return
+func (a *analyzer) checkScalarStyle(n *yaml.Node, ctx scalarContext) {
+	if isUnnecessarySingleQuote(n, ctx.inFlow, ctx.isKey) {
+		a.emitAdv(n, -1, "taskfile/unnecessary-single-quotes",
+			fmt.Sprintf("single-quoted scalar %q can be written as a plain YAML scalar", n.Value),
+			fmt.Sprintf("Remove unnecessary single quotes around %q; keep single quotes only when YAML syntax requires them.", n.Value))
 	}
-	childFlow := inFlow || (n.Style&yaml.FlowStyle != 0)
-	switch n.Kind {
-	case yaml.DocumentNode:
-		for _, c := range n.Content {
-			a.checkDocumentScalars(c, inFlow, false)
-		}
-	case yaml.MappingNode:
-		for i := 0; i+1 < len(n.Content); i += 2 {
-			a.checkDocumentScalars(n.Content[i], childFlow, true)
-			a.checkDocumentScalars(n.Content[i+1], childFlow, false)
-		}
-	case yaml.SequenceNode:
-		for _, c := range n.Content {
-			a.checkDocumentScalars(c, childFlow, false)
-		}
-	case yaml.ScalarNode:
-		if isUnnecessarySingleQuote(n, inFlow, isKey) {
-			a.emitAdv(n, -1, "taskfile/unnecessary-single-quotes",
-				fmt.Sprintf("single-quoted scalar %q can be written as a plain YAML scalar", n.Value),
-				fmt.Sprintf("Remove unnecessary single quotes around %q; keep single quotes only when YAML syntax requires them.", n.Value))
-		}
-		if strings.Contains(n.Value, "{{") {
-			forEachGoTemplate(n.Value, func(start, end, lineOff int) bool {
-				if hasSpacedTemplateDelims(n.Value[start+2 : end-2]) {
-					a.emitAdv(n, lineOff, "taskfile/spaced-go-template",
-						fmt.Sprintf("Go template %q has unnecessary inner whitespace", n.Value[start:end]),
-						`Use compact Go template syntax without padding spaces (e.g. '{{.VAR}}', or single-space trim markers '{{- .VAR -}}').`)
-				}
-				return true
-			})
-		}
+	if strings.Contains(n.Value, "{{") {
+		forEachGoTemplate(n.Value, func(start, end, lineOff int) bool {
+			if hasSpacedTemplateDelims(n.Value[start+2 : end-2]) {
+				a.emitAdv(n, lineOff, "taskfile/spaced-go-template",
+					fmt.Sprintf("Go template %q has unnecessary inner whitespace", n.Value[start:end]),
+					`Use compact Go template syntax without padding spaces (e.g. '{{.VAR}}', or single-space trim markers '{{- .VAR -}}').`)
+			}
+			return true
+		})
 	}
 }
 
@@ -593,22 +536,22 @@ func hasSpacedTemplateDelims(inner string) bool {
 
 func (a *analyzer) checkFieldOrder(m *yaml.Node, order map[string]int, level, taskName string) {
 	maxRank, maxKey := -1, ""
-	for _, p := range orderedMapPairs(m) {
-		rank, known := order[p.key.Value]
+	for key := range taskyaml.Pairs(m) {
+		rank, known := order[key.Value]
 		if !known {
 			continue
 		}
 		if rank < maxRank {
-			msg := fmt.Sprintf("root key %q should appear before %q", p.key.Value, maxKey)
+			msg := fmt.Sprintf("root key %q should appear before %q", key.Value, maxKey)
 			if level != "root" {
-				msg = fmt.Sprintf("task %q key %q should appear before %q", taskName, p.key.Value, maxKey)
+				msg = fmt.Sprintf("task %q key %q should appear before %q", taskName, key.Value, maxKey)
 			}
-			a.emitAdv(p.key, -1, "taskfile/field-order", msg,
-				fmt.Sprintf("Reorder %q before %q to follow the canonical Taskfile %s field order.", p.key.Value, maxKey, level))
+			a.emitAdv(key, -1, "taskfile/field-order", msg,
+				fmt.Sprintf("Reorder %q before %q to follow the canonical Taskfile %s field order.", key.Value, maxKey, level))
 			continue
 		}
 		if rank > maxRank {
-			maxRank, maxKey = rank, p.key.Value
+			maxRank, maxKey = rank, key.Value
 		}
 	}
 }
@@ -618,7 +561,7 @@ func (a *analyzer) checkFieldOrder(m *yaml.Node, order map[string]int, level, ta
 func (a *analyzer) checkSetPipefail(setNode *yaml.Node, level, taskName string, cmdNode *yaml.Node) {
 	var nodes []*yaml.Node
 	for _, item := range seqItems(setNode) {
-		if item = derefAlias(item); item != nil && item.Kind == yaml.ScalarNode && item.Value == "pipefail" {
+		if item = taskyaml.Deref(item); item != nil && item.Kind == yaml.ScalarNode && item.Value == "pipefail" {
 			nodes = append(nodes, item)
 		}
 	}
@@ -647,10 +590,10 @@ func (a *analyzer) checkSetPipefail(setNode *yaml.Node, level, taskName string, 
 // --- Rule 11: taskfile/public-metadata ---
 
 func (a *analyzer) checkTaskPublicDesc(taskKey, taskVal *yaml.Node) {
-	if iv := mapVal(taskVal, "internal"); iv != nil && iv.Kind == yaml.ScalarNode && strings.EqualFold(iv.Value, "true") {
+	if iv := taskyaml.Lookup(taskVal, "internal"); iv != nil && iv.Kind == yaml.ScalarNode && strings.EqualFold(iv.Value, "true") {
 		return
 	}
-	desc := mapVal(taskVal, "desc")
+	desc := taskyaml.Lookup(taskVal, "desc")
 	if desc == nil || desc.Kind != yaml.ScalarNode || strings.TrimSpace(desc.Value) == "" {
 		anchor := taskKey
 		if desc != nil {
@@ -675,13 +618,13 @@ func (a *analyzer) checkFastGateTask(taskKey, taskVal *yaml.Node) {
 		return
 	}
 	if taskVal.Kind == yaml.MappingNode {
-		if iv := mapVal(taskVal, "internal"); iv != nil && iv.Kind == yaml.ScalarNode && strings.EqualFold(iv.Value, "true") {
+		if iv := taskyaml.Lookup(taskVal, "internal"); iv != nil && iv.Kind == yaml.ScalarNode && strings.EqualFold(iv.Value, "true") {
 			a.emitAdv(iv, -1, "taskfile/fast-gate-internal",
 				`task "check:fast" is marked "internal: true" and cannot be invoked via 'task check:fast'`,
 				`Remove "internal: true" from "check:fast" and add a concise "desc:" so both humans and 'plumb hook stop' can run it.`)
 		}
-		a.checkFastGateCmdItems(seqItems(mapVal(taskVal, "cmd")))
-		a.checkFastGateCmdItems(seqItems(mapVal(taskVal, "cmds")))
+		a.checkFastGateCmdItems(seqItems(taskyaml.Lookup(taskVal, "cmd")))
+		a.checkFastGateCmdItems(seqItems(taskyaml.Lookup(taskVal, "cmds")))
 		return
 	}
 	a.checkFastGateCmdItems(seqItems(taskVal))
@@ -689,13 +632,13 @@ func (a *analyzer) checkFastGateTask(taskKey, taskVal *yaml.Node) {
 
 func (a *analyzer) checkFastGateCmdItems(items []*yaml.Node) {
 	for _, item := range items {
-		item = derefAlias(item)
+		item = taskyaml.Deref(item)
 		if item == nil {
 			continue
 		}
 		cmdNode := item
 		if item.Kind == yaml.MappingNode {
-			cmdNode = mapVal(item, "cmd")
+			cmdNode = taskyaml.Lookup(item, "cmd")
 		}
 		if cmdNode == nil || cmdNode.Kind != yaml.ScalarNode {
 			continue

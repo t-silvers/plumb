@@ -4,10 +4,22 @@ import (
 	"bytes"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/t-silvers/plumb/internal/diag"
 )
+
+// errorSnapshot returns only SeverityError diagnostics, in emission order.
+func errorSnapshot(r *diag.Reporter) []diag.Diagnostic {
+	var out []diag.Diagnostic
+	for _, d := range r.Diagnostics() {
+		if d.Severity == diag.SeverityError {
+			out = append(out, d)
+		}
+	}
+	return out
+}
 
 func TestReporterSeveritySeparationAndFormatting(t *testing.T) {
 	r := diag.NewReporter()
@@ -30,12 +42,12 @@ func TestReporterSeveritySeparationAndFormatting(t *testing.T) {
 	if got := len(r.Diagnostics()); got != 1 {
 		t.Fatalf("expected 1 diagnostic, got %d", got)
 	}
-	if got := len(r.Errors()); got != 0 {
+	if got := len(errorSnapshot(r)); got != 0 {
 		t.Fatalf("expected 0 errors, got %d", got)
 	}
 
 	var hookBuf bytes.Buffer
-	if err := r.WriteText(&hookBuf, true); err != nil {
+	if err := r.WriteText(&hookBuf, diag.TextOptions{ErrorsOnly: true}); err != nil {
 		t.Fatal(err)
 	}
 	if hookBuf.Len() != 0 {
@@ -52,7 +64,7 @@ func TestReporterSeveritySeparationAndFormatting(t *testing.T) {
 	if !r.HasErrors() {
 		t.Fatal("default severity error must flip HasErrors")
 	}
-	if got := len(r.Errors()); got != 1 {
+	if got := len(errorSnapshot(r)); got != 1 {
 		t.Fatalf("expected 1 error, got %d", got)
 	}
 
@@ -70,7 +82,7 @@ func TestReporterSeveritySeparationAndFormatting(t *testing.T) {
 	}
 
 	hookBuf.Reset()
-	if err := r.WriteText(&hookBuf, true); err != nil {
+	if err := r.WriteText(&hookBuf, diag.TextOptions{ErrorsOnly: true}); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(hookBuf.String(), "dlt-pipeline-overrides-config") {
@@ -147,7 +159,7 @@ func TestReporterWriteJSON(t *testing.T) {
 	}
 }
 
-func TestWriteTextWithOptionsDedupHints(t *testing.T) {
+func TestWriteTextDedupHints(t *testing.T) {
 	r := diag.NewReporter()
 	for _, d := range []diag.Diagnostic{
 		{Path: "mise.toml", Line: 2, RuleID: "mise/portable-path", Message: "A", Hint: "Use {{ config_root }}."},
@@ -159,7 +171,7 @@ func TestWriteTextWithOptionsDedupHints(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := r.WriteTextWithOptions(&buf, diag.TextOptions{ErrorsOnly: true, DedupHints: true}); err != nil {
+	if err := r.WriteText(&buf, diag.TextOptions{ErrorsOnly: true, DedupHints: true}); err != nil {
 		t.Fatal(err)
 	}
 	got := buf.String()
@@ -176,5 +188,34 @@ func TestWriteTextWithOptionsDedupHints(t *testing.T) {
 		if strings.TrimSpace(d.Hint) == "" {
 			t.Errorf("diagnostic %d hint mutated in Reporter: %+v", i, d)
 		}
+	}
+}
+
+func TestReporterConcurrentSnapshots(t *testing.T) {
+	r := diag.NewReporter()
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			for j := range 100 {
+				r.Emit(diag.Diagnostic{Line: i*100 + j + 1, RuleID: "original"})
+				if !r.HasErrors() {
+					t.Error("missing error after Emit")
+				}
+				snapshot := r.Diagnostics()
+				snapshot[0].RuleID = "mutated"
+			}
+		})
+	}
+	wg.Wait()
+	got := r.Diagnostics()
+	if len(got) != 800 {
+		t.Fatalf("expected 800 diagnostics, got %d", len(got))
+	}
+	seen := map[int]bool{}
+	for _, d := range got {
+		if seen[d.Line] || d.RuleID != "original" {
+			t.Fatalf("lost snapshot isolation: %+v", d)
+		}
+		seen[d.Line] = true
 	}
 }

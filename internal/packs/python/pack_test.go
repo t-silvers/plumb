@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/t-silvers/plumb/internal/diag"
+	"github.com/t-silvers/plumb/internal/lint"
 	"github.com/t-silvers/plumb/internal/packs/python"
 )
 
@@ -31,7 +32,7 @@ func checkSingle(t *testing.T, relPath, content string) *diag.Reporter {
 	t.Helper()
 	p := writeFile(t, filepath.Join(t.TempDir(), relPath), content)
 	r := diag.NewReporter()
-	if err := python.New().CheckFile(p, r); err != nil {
+	if err := python.Pack.CheckFiles([]string{p}, lint.DiffContext{}, r); err != nil {
 		t.Fatalf("CheckFile(%s): %v", relPath, err)
 	}
 	for _, d := range r.Diagnostics() {
@@ -203,7 +204,7 @@ func TestPythonWorkspaceAndPureDBT(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")
 	}
-	pack := python.New()
+	pack := python.Pack
 
 	// Clean uv workspace: root configures Ruff + ty; member inherits cleanly.
 	tmp := t.TempDir()
@@ -217,14 +218,14 @@ func TestPythonWorkspaceAndPureDBT(t *testing.T) {
 	writeFile(t, filepath.Join(tmp, "el", "clean.py"), "x = isinstance(1, int) and not isinstance(1, bool)\n")
 
 	r := diag.NewReporter()
-	if err := pack.Run([]string{"--no-secrets", tmp}, r, nil); err != nil || r.HasErrors() {
+	if err := pack.RunTargets([]string{tmp}, lint.DirOptions{}, r); err != nil || r.HasErrors() {
 		t.Fatalf("clean workspace failed: err=%v out=%q", err, r.String())
 	}
 
 	// Workspace member with bare select fails.
 	writeFile(t, member, "[tool.ruff.lint]\nselect = [\"E\"]\n")
 	r = diag.NewReporter()
-	if err := pack.CheckFile(member, r); err != nil {
+	if err := pack.CheckFiles([]string{member}, lint.DiffContext{}, r); err != nil {
 		t.Fatal(err)
 	}
 	assertRules(t, r, []string{"python/ruff-no-bare-select"}, nil)
@@ -234,14 +235,14 @@ func TestPythonWorkspaceAndPureDBT(t *testing.T) {
 	writeFile(t, filepath.Join(dbtDir, "dbt_project.yml"), "name: wh\n")
 	dbtPy := writeFile(t, filepath.Join(dbtDir, "pyproject.toml"), "[project]\nname = \"wh\"\n[tool.uv]\npackage = false\n")
 	r = diag.NewReporter()
-	if err := pack.CheckFile(dbtPy, r); err != nil {
+	if err := pack.CheckFiles([]string{dbtPy}, lint.DiffContext{}, r); err != nil {
 		t.Fatal(err)
 	}
 	assertRules(t, r, nil, nil)
 
 	writeFile(t, dbtPy, "[project]\nname = \"wh\"\n[tool.ruff.lint]\nselect = [\"E\"]\n")
 	r = diag.NewReporter()
-	if err := pack.CheckFile(dbtPy, r); err != nil {
+	if err := pack.CheckFiles([]string{dbtPy}, lint.DiffContext{}, r); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Contains(ruleIDs(r, diag.SeverityError), "python/ruff-no-bare-select") {
@@ -270,9 +271,9 @@ func TestPythonAuditDirStandaloneJscpdWithoutASTGrep(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 
 	r := diag.NewReporter()
-	ran, err := python.New().AuditDir(dir, r)
-	if err != nil || !ran {
-		t.Fatalf("expected .jscpd.json AuditDir to run without ast-grep, ran=%v err=%v", ran, err)
+	err := python.Pack.CheckDir(dir, lint.DirOptions{Audit: true}, r)
+	if err != nil {
+		t.Fatalf("expected .jscpd.json AuditDir to run without ast-grep, err=%v", err)
 	}
 	assertRules(t, r, []string{"python/jscpd-ignore-required"}, nil)
 }

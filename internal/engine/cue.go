@@ -18,6 +18,7 @@ import (
 	cuejson "cuelang.org/go/encoding/json"
 	cuetoml "cuelang.org/go/encoding/toml"
 	cueyaml "cuelang.org/go/encoding/yaml"
+	"github.com/tidwall/jsonc"
 
 	"github.com/t-silvers/plumb/internal/diag"
 )
@@ -57,103 +58,85 @@ func DecodeTOML(ctx *cue.Context, name string, data []byte) (cue.Value, error) {
 	return v, v.Err()
 }
 
-// DecodeJSONC decodes JSON or JSONC (line comments, block comments, trailing commas)
-// into a CUE value in ctx while preserving exact 1-based line and column positions.
-func DecodeJSONC(ctx *cue.Context, name string, data []byte) (cue.Value, error) {
-	expr, err := cuejson.Extract(name, stripJSONC(data))
+// DecodeJSON decodes strict JSON or, for .jsonc files, JSON with line comments,
+// block comments and trailing commas. Both preserve 1-based source positions.
+func DecodeJSON(ctx *cue.Context, name string, data []byte) (cue.Value, error) {
+	if strings.EqualFold(filepath.Ext(name), ".jsonc") {
+		data = stripJSONC(data)
+	}
+	v, err := buildJSON(ctx, name, data)
 	if err != nil {
 		return cue.Value{}, err
 	}
-	v := ctx.BuildExpr(expr)
 	return v, v.Err()
+}
+
+// Strict JSON schema checks defer BuildExpr errors to unification for rule attribution.
+func buildJSON(ctx *cue.Context, name string, data []byte) (cue.Value, error) {
+	expr, err := cuejson.Extract(name, data)
+	if err != nil {
+		return cue.Value{}, err
+	}
+	return ctx.BuildExpr(expr), nil
+}
+
+// Lookup treats every key as a literal field, including names like "extend-select".
+func Lookup(v cue.Value, keys ...string) cue.Value {
+	if !v.Exists() {
+		return cue.Value{}
+	}
+	sels := make([]cue.Selector, len(keys))
+	for i, k := range keys {
+		sels[i] = cue.Str(k)
+	}
+	return v.LookupPath(cue.MakePath(sels...))
+}
+
+// StringList distinguishes a valid empty list from missing, null and non-list values.
+func StringList(v cue.Value) ([]string, bool) {
+	if v.Kind() != cue.ListKind {
+		return nil, false
+	}
+	var out []string
+	if err := v.Decode(&out); err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+// EmitAt preserves file-level diagnostics when the source has no usable position.
+func EmitAt(r *diag.Reporter, path string, pos token.Pos, d diag.Diagnostic) {
+	d.Path = path
+	if pos.IsValid() && pos.Line() > 0 {
+		d.Line = pos.Line()
+		d.Col = pos.Column()
+	}
+	r.Emit(d)
 }
 
 // stripJSONC replaces // line comments, /* ... */ block comments, and trailing commas
 // outside JSON strings with ASCII spaces while preserving newlines verbatim so token
 // line and column positions match the original source.
 func stripJSONC(src []byte) []byte {
-	out := make([]byte, len(src))
-	inString := false
-	escaped := false
-
-	for i := 0; i < len(src); i++ {
-		c := src[i]
-		if inString {
-			out[i] = c
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inString = false
-			}
-			continue
+	// jsonc v0.3.4 preserves tabs in comments and skips all C0 controls
+	// before closing delimiters. Hide tabs as blankable whitespace and
+	// protect other non-JSON controls as non-whitespace until after stripping.
+	out := make([]byte, len(src), len(src)+3)
+	copy(out, src)
+	for i, c := range src {
+		switch {
+		case c == '\t':
+			out[i] = '\v'
+		case c < ' ' && c != '\r' && c != '\n':
+			out[i] = '!'
 		}
-		if c == '"' {
-			inString = true
-			out[i] = c
-			continue
-		}
-		if c == '/' && i+1 < len(src) && src[i+1] == '/' {
-			out[i] = ' '
-			out[i+1] = ' '
-			for i += 2; i < len(src); i++ {
-				if src[i] == '\n' || src[i] == '\r' {
-					out[i] = src[i]
-					break
-				}
-				out[i] = ' '
-			}
-			continue
-		}
-		if c == '/' && i+1 < len(src) && src[i+1] == '*' {
-			out[i] = ' '
-			out[i+1] = ' '
-			for i += 2; i < len(src); i++ {
-				if src[i] == '*' && i+1 < len(src) && src[i+1] == '/' {
-					out[i] = ' '
-					out[i+1] = ' '
-					i++
-					break
-				}
-				if src[i] == '\n' || src[i] == '\r' {
-					out[i] = src[i]
-				} else {
-					out[i] = ' '
-				}
-			}
-			continue
-		}
-		out[i] = c
 	}
-
-	// Second pass: replace trailing commas before '}' or ']' outside strings.
-	inString = false
-	escaped = false
-	for i := 0; i < len(out); i++ {
-		c := out[i]
-		if inString {
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inString = false
-			}
-			continue
-		}
-		if c == '"' {
-			inString = true
-			continue
-		}
-		if c == ',' {
-			j := i + 1
-			for j < len(out) && (out[j] == ' ' || out[j] == '\t' || out[j] == '\r' || out[j] == '\n') {
-				j++
-			}
-			if j < len(out) && (out[j] == '}' || out[j] == ']') {
-				out[i] = ' '
-			}
+	// Close unterminated block comments. The space keeps a final slash
+	// from opening a new comment with the synthetic terminator.
+	out = jsonc.ToJSONInPlace(append(out, " */"...))[:len(src)]
+	for i, c := range src {
+		if c < ' ' && out[i] != ' ' {
+			out[i] = c
 		}
 	}
 	return out
@@ -255,13 +238,12 @@ func (s *CUESchema) Validate(targetPath string, r *diag.Reporter) error {
 			isDisjHeader: strings.Contains(format, "errors in empty disjunction:"),
 			fromFileRule: fromFile,
 			diag: diag.Diagnostic{
-				Path:     targetPath,
-				Line:     line,
-				Col:      col,
-				RuleID:   rule.ruleID,
-				Severity: diag.SeverityError,
-				Message:  formatCUEError(e),
-				Hint:     rule.hint,
+				Path:    targetPath,
+				Line:    line,
+				Col:     col,
+				RuleID:  rule.ruleID,
+				Message: formatCUEError(e),
+				Hint:    rule.hint,
 			},
 		})
 	}
@@ -278,13 +260,9 @@ func (s *CUESchema) decodeTarget(targetPath string, data []byte) (cue.Value, err
 	case ".toml":
 		return DecodeTOML(s.ctx, targetPath, data)
 	case ".json":
-		expr, err := cuejson.Extract(targetPath, data)
-		if err != nil {
-			return cue.Value{}, err
-		}
-		return s.ctx.BuildExpr(expr), nil
+		return buildJSON(s.ctx, targetPath, data)
 	case ".jsonc":
-		return DecodeJSONC(s.ctx, targetPath, data)
+		return DecodeJSON(s.ctx, targetPath, data)
 	case ".yaml", ".yml":
 		file, err := cueyaml.Extract(targetPath, data)
 		if err != nil {

@@ -57,7 +57,7 @@ func checkPyprojectWithDiff(displayPath, absPath string, diff lint.DiffContext, 
 	switch {
 	case isWorkspaceMember(ctx, absPath):
 		checkMemberRuff(doc, displayPath, sub)
-	case isPureDBTDir(filepath.Dir(absPath)) && !lookup(doc, "tool", "ruff").Exists():
+	case engine.FileExists(filepath.Join(filepath.Dir(absPath), "dbt_project.yml")) && !engine.Lookup(doc, "tool", "ruff").Exists():
 		return nil // SQL-only dbt project with no [tool.ruff]
 	default:
 		checkRootRuff(doc, displayPath, sub)
@@ -90,39 +90,37 @@ func checkPyprojectWithDiff(displayPath, absPath string, diff lint.DiffContext, 
 }
 
 func checkMemberRuff(doc cue.Value, path string, r *diag.Reporter) {
-	sel := lookup(doc, "tool", "ruff", "lint", "select")
+	sel := engine.Lookup(doc, "tool", "ruff", "lint", "select")
 	if !sel.Exists() {
 		return
 	}
-	emitAt(r, path, sel, diag.Diagnostic{
-		RuleID:   "python/ruff-no-bare-select",
-		Severity: diag.SeverityError,
-		Message:  "[tool.ruff.lint].select overrides Ruff defaults; use extend-select instead",
-		Hint:     "Replace [tool.ruff.lint].select with extend-select in workspace-member pyproject.toml so Ruff default rules stay enabled.",
+	engine.EmitAt(r, path, valuePos(sel), diag.Diagnostic{
+		RuleID:  "python/ruff-no-bare-select",
+		Message: "[tool.ruff.lint].select overrides Ruff defaults; use extend-select instead",
+		Hint:    "Replace [tool.ruff.lint].select with extend-select in workspace-member pyproject.toml so Ruff default rules stay enabled.",
 	})
 }
 
 func checkRootRuff(doc cue.Value, path string, r *diag.Reporter) {
-	lintVal := lookup(doc, "tool", "ruff", "lint")
+	lintVal := engine.Lookup(doc, "tool", "ruff", "lint")
 	if !lintVal.Exists() || lintVal.Kind() != cue.StructKind {
-		emitAt(r, path, firstExisting(doc, []string{"tool", "ruff", "lint"}, []string{"tool", "ruff"}, []string{"tool"}), diag.Diagnostic{
-			RuleID:   "python/ruff-config-required",
-			Severity: diag.SeverityError,
-			Message:  "missing [tool.ruff.lint] table",
-			Hint:     "Add [tool.ruff.lint] with extend-select in root pyproject.toml.",
+		anchor := firstExisting(doc, []string{"tool", "ruff", "lint"}, []string{"tool", "ruff"}, []string{"tool"})
+		engine.EmitAt(r, path, valuePos(anchor), diag.Diagnostic{
+			RuleID:  "python/ruff-config-required",
+			Message: "missing [tool.ruff.lint] table",
+			Hint:    "Add [tool.ruff.lint] with extend-select in root pyproject.toml.",
 		})
 		return
 	}
 
-	bareSelect := lookup(lintVal, "select")
-	extendSelect := lookup(lintVal, "extend-select")
+	bareSelect := engine.Lookup(lintVal, "select")
+	extendSelect := engine.Lookup(lintVal, "extend-select")
 
 	if bareSelect.Exists() {
-		emitAt(r, path, bareSelect, diag.Diagnostic{
-			RuleID:   "python/ruff-no-bare-select",
-			Severity: diag.SeverityError,
-			Message:  "[tool.ruff.lint].select overrides Ruff defaults; use extend-select instead",
-			Hint:     "Replace [tool.ruff.lint].select with extend-select in pyproject.toml so Ruff default E/F rules stay enabled (and include required codes E402, B905, PERF401).",
+		engine.EmitAt(r, path, valuePos(bareSelect), diag.Diagnostic{
+			RuleID:  "python/ruff-no-bare-select",
+			Message: "[tool.ruff.lint].select overrides Ruff defaults; use extend-select instead",
+			Hint:    "Replace [tool.ruff.lint].select with extend-select in pyproject.toml so Ruff default E/F rules stay enabled (and include required codes E402, B905, PERF401).",
 		})
 	}
 
@@ -132,23 +130,21 @@ func checkRootRuff(doc cue.Value, path string, r *diag.Reporter) {
 		anchor = bareSelect
 	}
 	if !anchor.Exists() {
-		emitAt(r, path, lintVal, diag.Diagnostic{
-			RuleID:   "python/ruff-extend-select-required",
-			Severity: diag.SeverityError,
-			Message:  "missing [tool.ruff.lint].extend-select",
-			Hint:     `Add extend-select = ["E402", "B905", "PERF401"] (and optionally complexity rules ["C901", "PLR0912", "PLR0913", "PLR0915"]) under [tool.ruff.lint] in pyproject.toml.`,
+		engine.EmitAt(r, path, valuePos(lintVal), diag.Diagnostic{
+			RuleID:  "python/ruff-extend-select-required",
+			Message: "missing [tool.ruff.lint].extend-select",
+			Hint:    `Add extend-select = ["E402", "B905", "PERF401"] (and optionally complexity rules ["C901", "PLR0912", "PLR0913", "PLR0915"]) under [tool.ruff.lint] in pyproject.toml.`,
 		})
 		return
 	}
 
-	codes, ok := stringSlice(anchor)
+	codes, ok := engine.StringList(anchor)
 	if !ok {
 		if extendSelect.Exists() {
-			emitAt(r, path, extendSelect, diag.Diagnostic{
-				RuleID:   "python/ruff-extend-select-required",
-				Severity: diag.SeverityError,
-				Message:  "[tool.ruff.lint].extend-select must be a list of rule codes",
-				Hint:     `Configure [tool.ruff.lint].extend-select as a list (at minimum ["E402", "B905", "PERF401"]) in pyproject.toml.`,
+			engine.EmitAt(r, path, valuePos(extendSelect), diag.Diagnostic{
+				RuleID:  "python/ruff-extend-select-required",
+				Message: "[tool.ruff.lint].extend-select must be a list of rule codes",
+				Hint:    `Configure [tool.ruff.lint].extend-select as a list (at minimum ["E402", "B905", "PERF401"]) in pyproject.toml.`,
 			})
 		}
 		return
@@ -164,7 +160,7 @@ func checkRootRuff(doc cue.Value, path string, r *diag.Reporter) {
 		} else {
 			hint += "."
 		}
-		emitAt(r, path, anchor, diag.Diagnostic{
+		engine.EmitAt(r, path, valuePos(anchor), diag.Diagnostic{
 			RuleID:   "python/ruff-require-" + strings.ToLower(req.code),
 			Severity: req.severity,
 			Message:  fmt.Sprintf("[tool.ruff.lint].extend-select is missing %q", req.code),
@@ -174,17 +170,16 @@ func checkRootRuff(doc cue.Value, path string, r *diag.Reporter) {
 }
 
 func checkTyConfig(doc cue.Value, path string, r *diag.Reporter) {
-	ty := lookup(doc, "tool", "ty")
+	ty := engine.Lookup(doc, "tool", "ty")
 	if !ty.Exists() {
 		return
 	}
 	const hint = `Add '.agents' to [tool.ty.src].exclude (or scope [tool.ty.src].include to source directories like ["src", "tests"] without '.' or '.agents') in pyproject.toml.`
 	emit := func(v cue.Value, msg string) {
-		emitAt(r, path, v, diag.Diagnostic{
-			RuleID:   "python/ty-exclude-agents",
-			Severity: diag.SeverityError,
-			Message:  msg,
-			Hint:     hint,
+		engine.EmitAt(r, path, valuePos(v), diag.Diagnostic{
+			RuleID:  "python/ty-exclude-agents",
+			Message: msg,
+			Hint:    hint,
 		})
 	}
 
@@ -192,23 +187,23 @@ func checkTyConfig(doc cue.Value, path string, r *diag.Reporter) {
 		emit(ty, "[tool.ty] must be a table with [tool.ty.src]")
 		return
 	}
-	src := lookup(ty, "src")
+	src := engine.Lookup(ty, "src")
 	if !src.Exists() || src.Kind() != cue.StructKind {
 		emit(ty, "missing [tool.ty.src] table")
 		return
 	}
 
 	var inc, exc []string
-	if v := lookup(src, "include"); v.Exists() {
+	if v := engine.Lookup(src, "include"); v.Exists() {
 		var ok bool
-		if inc, ok = stringSlice(v); !ok {
+		if inc, ok = engine.StringList(v); !ok {
 			emit(v, "[tool.ty.src].include must be a list of paths")
 			return
 		}
 	}
-	if v := lookup(src, "exclude"); v.Exists() {
+	if v := engine.Lookup(src, "exclude"); v.Exists() {
 		var ok bool
-		if exc, ok = stringSlice(v); !ok {
+		if exc, ok = engine.StringList(v); !ok {
 			emit(v, "[tool.ty.src].exclude must be a list of paths")
 			return
 		}
@@ -221,14 +216,6 @@ func checkTyConfig(doc cue.Value, path string, r *diag.Reporter) {
 	}
 }
 
-func lookup(v cue.Value, keys ...string) cue.Value {
-	sels := make([]cue.Selector, len(keys))
-	for i, k := range keys {
-		sels[i] = cue.Str(k)
-	}
-	return v.LookupPath(cue.MakePath(sels...))
-}
-
 func isBroadTyInclude(p string) bool {
 	return strings.TrimSpace(p) == "" || broadDotRE.MatchString(p) || agentsPathRE.MatchString(p)
 }
@@ -239,45 +226,20 @@ func hasAnyCode(selected, accepted []string) bool {
 	})
 }
 
-func stringSlice(v cue.Value) ([]string, bool) {
-	if v.Kind() != cue.ListKind {
-		return nil, false
-	}
-	var out []string
-	if err := v.Decode(&out); err != nil {
-		return nil, false
-	}
-	return out, true
-}
-
-func emitAt(r *diag.Reporter, path string, v cue.Value, d diag.Diagnostic) {
-	d.Path = path
-	if pos := valuePos(v); pos.IsValid() && pos.Line() > 0 {
-		d.Line = pos.Line()
-		d.Col = pos.Column()
-	}
-	r.Emit(d)
-}
-
 func valuePos(v cue.Value) token.Pos {
-	if !v.Exists() {
-		return token.NoPos
-	}
-	if pos := v.Pos(); pos.IsValid() && pos.Line() > 0 {
-		return pos
-	}
+	pos := v.Pos()
 	// Multi-header TOML tables can have NoPos on the merged struct; fall back to first child field.
-	if v.Kind() == cue.StructKind {
+	if (!pos.IsValid() || pos.Line() <= 0) && v.Kind() == cue.StructKind {
 		if it, err := v.Fields(); err == nil && it.Next() {
 			return it.Value().Pos()
 		}
 	}
-	return token.NoPos
+	return pos
 }
 
 func firstExisting(doc cue.Value, paths ...[]string) cue.Value {
 	for _, p := range paths {
-		if v := lookup(doc, p...); v.Exists() {
+		if v := engine.Lookup(doc, p...); v.Exists() {
 			return v
 		}
 	}
@@ -287,8 +249,8 @@ func firstExisting(doc cue.Value, paths ...[]string) cue.Value {
 // pyprojectSectionChanges compares decoded [tool.ruff] and [tool.ty] subtrees against diff.BaseRef.
 // Fails closed (both changed) for new/untracked files, paths outside the repo, or invalid TOML.
 func pyprojectSectionChanges(ctx *cue.Context, currDoc cue.Value, absPath string, diff lint.DiffContext) (ruffChanged, tyChanged bool) {
-	repoRoot := evalSymlinksOrClean(diff.RepoRoot)
-	resolved := evalSymlinksOrClean(absPath)
+	repoRoot := engine.CanonicalPath(diff.RepoRoot)
+	resolved := engine.CanonicalPath(absPath)
 	rel, err := filepath.Rel(repoRoot, resolved)
 	if err != nil || rel == "." || !filepath.IsLocal(rel) {
 		return true, true
@@ -306,23 +268,11 @@ func pyprojectSectionChanges(ctx *cue.Context, currDoc cue.Value, absPath string
 }
 
 func subtreeChanged(baseDoc, currDoc cue.Value, keys ...string) bool {
-	b, c := lookup(baseDoc, keys...), lookup(currDoc, keys...)
+	b, c := engine.Lookup(baseDoc, keys...), engine.Lookup(currDoc, keys...)
 	if !b.Exists() && !c.Exists() {
 		return false
 	}
 	return b.Exists() != c.Exists() || !b.Equals(c)
-}
-
-func evalSymlinksOrClean(path string) string {
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		return resolved
-	}
-	return filepath.Clean(path)
-}
-
-func isPureDBTDir(dir string) bool {
-	info, err := os.Stat(filepath.Join(dir, "dbt_project.yml"))
-	return err == nil && !info.IsDir()
 }
 
 // isWorkspaceMember reports whether absPyproject sits below a parent pyproject.toml
@@ -351,5 +301,5 @@ func hasUVWorkspace(ctx *cue.Context, pyprojectPath string) bool {
 	if err != nil {
 		return false
 	}
-	return lookup(doc, "tool", "uv", "workspace").Exists()
+	return engine.Lookup(doc, "tool", "uv", "workspace").Exists()
 }
