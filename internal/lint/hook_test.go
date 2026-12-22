@@ -412,3 +412,128 @@ func TestStopRetainsFindingsAndGateAfterOperationalError(t *testing.T) {
 		t.Fatalf("partial findings and gate: %d %q %q", code, out.String(), stderr.String())
 	}
 }
+
+func TestHookStopTurnStartMtimeScoping(t *testing.T) {
+	packs := []lint.Pack{dlt.Pack, mise.Pack}
+	const fastTaskfile = "version: '3'\ntasks:\n  check:fast:\n    desc: Fast checks\n    cmds:\n      - echo ok\n"
+	writeTP := func(lines ...string) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "transcript.jsonl")
+		writeHookFile(t, p, strings.Join(lines, "\n")+"\n")
+		return p
+	}
+	payload := func(fields map[string]any) string {
+		t.Helper()
+		b, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+
+	t.Run("pre-existing dirty files are excluded and skip check:fast across all harnesses", func(t *testing.T) {
+		repo := initHookRepo(t)
+		tfPath := filepath.Join(repo, "Taskfile.yml")
+		badPath := filepath.Join(repo, "mise.toml")
+		writeHookFile(t, tfPath, fastTaskfile)
+		writeHookFile(t, badPath, "[env]\nBAD = \"/Users/alice/bad\"\n")
+		turnStart := time.Now().UTC().Truncate(time.Second)
+		old := turnStart.Add(-30 * time.Second)
+		for _, p := range []string{tfPath, badPath} {
+			if err := os.Chtimes(p, old, old); err != nil {
+				t.Fatal(err)
+			}
+		}
+		logFile := installFakeTask(t, "echo should-not-run; exit 1")
+		ts := turnStart.Format(time.RFC3339)
+
+		for _, tc := range []struct {
+			harness, key string
+			lines        []string
+		}{
+			{"antigravity", "transcriptPath", []string{
+				`{"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"` + ts + `"}`,
+				`{"source":"MODEL","type":"PLANNER_RESPONSE","thinking":"` + strings.Repeat("a", 128<<10) + `"}`,
+			}},
+			{"codex", "transcript_path", []string{
+				`{"timestamp":"` + ts + `","type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}`,
+			}},
+			{"claude", "transcript_path", []string{
+				`{"type":"user","timestamp":"` + ts + `","message":{"role":"user","content":"explain"}}`,
+			}},
+		} {
+			code, resp, errStr := runStopHook(t, packs, tc.harness, payload(map[string]any{
+				"cwd": repo, tc.key: writeTP(tc.lines...), "terminationReason": "NO_TOOL_CALL",
+			}))
+			if code != 0 || len(resp) != 0 || errStr != "" {
+				t.Fatalf("harness=%s old dirty files must return {}, got code=%d resp=%v err=%q", tc.harness, code, resp, errStr)
+			}
+		}
+		if _, err := os.Stat(logFile); !os.IsNotExist(err) {
+			t.Fatal("check:fast must not spawn when all dirty files predate turnStart")
+		}
+	})
+
+	t.Run("fresh edits block while unrelated pre-existing dirty files are ignored", func(t *testing.T) {
+		repo := initHookRepo(t)
+		badOld := filepath.Join(repo, "mise.toml")
+		goodNew := filepath.Join(repo, "clean.py")
+		writeHookFile(t, badOld, "[env]\nBAD = \"/Users/alice/bad\"\n")
+		writeHookFile(t, goodNew, "x = 1\n")
+
+		turnStart := time.Now().UTC().Truncate(time.Second)
+		old, fresh := turnStart.Add(-30*time.Second), turnStart.Add(2*time.Second)
+		if err := os.Chtimes(badOld, old, old); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(goodNew, fresh, fresh); err != nil {
+			t.Fatal(err)
+		}
+		tp := writeTP(`{"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"` + turnStart.Format(time.RFC3339) + `"}`)
+
+		// Only clean.py was modified this turn -> {} without blaming pre-existing mise.toml.
+		code, resp, _ := runStopHook(t, packs, "antigravity", payload(map[string]any{
+			"cwd": repo, "transcriptPath": tp, "terminationReason": "NO_TOOL_CALL",
+		}))
+		if code != 0 || len(resp) != 0 {
+			t.Fatalf("clean fresh edit must not blame old dirty mise.toml: code=%d resp=%v", code, resp)
+		}
+
+		// Touching a failing file in this turn blocks normally.
+		badNew := filepath.Join(repo, "pipe.py")
+		writeHookFile(t, badNew, "import dlt\ndlt.pipeline('x', dev_mode=True)\n")
+		if err := os.Chtimes(badNew, fresh, fresh); err != nil {
+			t.Fatal(err)
+		}
+		code, resp, _ = runStopHook(t, packs, "antigravity", payload(map[string]any{
+			"cwd": repo, "transcriptPath": tp, "terminationReason": "NO_TOOL_CALL",
+		}))
+		reason, _ := resp["reason"].(string)
+		if code != 0 || resp["decision"] != "continue" || !strings.Contains(reason, "dlt-hardcoded-dev-mode") || strings.Contains(reason, "mise/portable-path") {
+			t.Fatalf("expected continue for fresh pipe.py only, got code=%d resp=%v", code, resp)
+		}
+	})
+
+	t.Run("missing, malformed, or unrecognized transcripts fall back to changedFilesIn", func(t *testing.T) {
+		repo := initHookRepo(t)
+		badPath := filepath.Join(repo, "mise.toml")
+		writeHookFile(t, badPath, "[env]\nBAD = \"/Users/alice/bad\"\n")
+		old := time.Now().Add(-time.Hour)
+		if err := os.Chtimes(badPath, old, old); err != nil {
+			t.Fatal(err)
+		}
+		for _, tp := range []string{
+			filepath.Join(t.TempDir(), "missing.jsonl"),
+			writeTP(`{"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-22T16:30:00Z"}`, `{broken`),
+			writeTP(`{"unrelated":true}`),
+			writeTP(`{"source":"USER_EXPLICIT","type":"USER_INPUT"}`),
+		} {
+			code, resp, _ := runStopHook(t, packs, "antigravity", payload(map[string]any{
+				"cwd": repo, "transcriptPath": tp, "terminationReason": "NO_TOOL_CALL",
+			}))
+			if code != 0 || resp["decision"] != "continue" || !strings.Contains(resp["reason"].(string), "mise/portable-path") {
+				t.Fatalf("fallback failed for %s: code=%d resp=%v", tp, code, resp)
+			}
+		}
+	})
+}

@@ -90,6 +90,7 @@ plumb doctor [pack...]
 Coding agents can run a **Stop** hook right before finishing a reply. `plumb hook stop --harness <codex|antigravity|claude>` runs `plumb check --changed --secrets` and prints the JSON the harness expects (`{}` to finish, or `{"decision": "block"|"continue", "reason": "..."}` to send errors back for a fix).
 
 - Only `error` findings block or appear in the prompt (`advisory` never does). Repeated `(rule_id, hint)` hints are printed once.
+- When the harness supplies `transcriptPath` / `transcript_path`, `plumb` reads the latest user-turn start timestamp and scopes checks (and `check:fast`) to dirty files in `cwd` with `mtime >= turnStart - 1s` so read-only turns and pre-existing dirty edits don't block; missing or unparseable transcripts fall back to all changed files. Enforcing workspace write boundaries (blocking stray edits outside `cwd`) is intentionally left to harness `PreToolUse` hooks.
 - Exits cleanly (`{}`) outside Git repos and stops after one retry so agents don't loop.
 - If the repo root `Taskfile.yml` defines a public `check:fast` task (e.g., `go vet ./...` or `ruff check`), `plumb hook stop` runs `task -t <rootTaskfile> -d <repoRoot> check:fast` in the same pass. It times out after `15s` (`PLUMB_FAST_GATE_TIMEOUT`), fails open if `task` is missing or times out, and strips ANSI / caps output at 40 lines or 4 KiB.
 - Set `PLUMB_SKIP_STOP_HOOK=1` to skip the hook in scripts or orchestrators (e.g., `codex exec`), or `PLUMB_SKIP_FAST_GATE=1` to skip just `check:fast`.

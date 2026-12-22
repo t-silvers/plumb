@@ -9,16 +9,28 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/t-silvers/plumb/internal/diag"
 )
 
+const stopHookMtimeSkew = time.Second
+
 type stopHookInput struct {
-	CWD                string   `json:"cwd"`
-	WorkspacePaths     []string `json:"workspacePaths"`
-	StopHookActive     bool     `json:"stop_hook_active"`
-	ContinuationActive bool     `json:"continuationActive"`
-	TerminationReason  string   `json:"terminationReason"`
+	CWD                 string   `json:"cwd"`
+	WorkspacePaths      []string `json:"workspacePaths"`
+	TranscriptPath      string   `json:"transcriptPath"`
+	TranscriptPathSnake string   `json:"transcript_path"`
+	StopHookActive      bool     `json:"stop_hook_active"`
+	ContinuationActive  bool     `json:"continuationActive"`
+	TerminationReason   string   `json:"terminationReason"`
+}
+
+func (in stopHookInput) transcriptPath() string {
+	if in.TranscriptPath != "" {
+		return in.TranscriptPath
+	}
+	return in.TranscriptPathSnake
 }
 
 type stopHookDecision struct {
@@ -95,6 +107,12 @@ func stopDecision(harness string, packs []Pack, scanSecrets SecretScanner, stdin
 	if err != nil || len(files) == 0 {
 		return stopHookDecision{}
 	}
+	if turnStart, ok := lastTurnStart(in.transcriptPath(), harness); ok {
+		files = filterModifiedSince(files, turnStart.Add(-stopHookMtimeSkew))
+		if len(files) == 0 {
+			return stopHookDecision{}
+		}
+	}
 
 	r := diag.NewReporter()
 	if err := checkFiles(files, diff, packs, scanSecrets, r); err != nil {
@@ -120,4 +138,14 @@ func stopDecision(harness string, packs []Pack, scanSecrets SecretScanner, stdin
 		decision = "continue"
 	}
 	return stopHookDecision{Decision: decision, Reason: strings.Join(sections, "\n\n")}
+}
+
+func filterModifiedSince(files []string, cutoff time.Time) []string {
+	var out []string
+	for _, f := range files {
+		if info, err := os.Stat(f); err == nil && !info.IsDir() && !info.ModTime().Before(cutoff) {
+			out = append(out, f)
+		}
+	}
+	return out
 }
