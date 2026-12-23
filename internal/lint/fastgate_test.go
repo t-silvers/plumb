@@ -163,3 +163,96 @@ func TestInvalidFastGateTimeout(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildFastGateEnvXDGTaskRCFallback(t *testing.T) {
+	writeFile := func(path string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("remote:\n  trusted-hosts: [raw.githubusercontent.com]\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	getXDG := func(env []string) (vals []string) {
+		for _, kv := range env {
+			if val, ok := strings.CutPrefix(kv, "XDG_CONFIG_HOME="); ok {
+				vals = append(vals, val)
+			}
+		}
+		return vals
+	}
+
+	t.Run("injects-when-unset-and-xdg-taskrc-yml-present", func(t *testing.T) {
+		home := t.TempDir()
+		nativeCfg := filepath.Join(home, "Library", "Application Support")
+		xdgCfg := filepath.Join(home, ".config")
+		writeFile(filepath.Join(xdgCfg, "task", "taskrc.yml"))
+
+		got := buildFastGateEnv([]string{"HOME=" + home, "PATH=/usr/bin"}, nativeCfg, home)
+		vals := getXDG(got)
+		if len(vals) != 1 || vals[0] != xdgCfg {
+			t.Fatalf("XDG_CONFIG_HOME=%v, want [%q]", vals, xdgCfg)
+		}
+	})
+
+	t.Run("injects-and-replaces-blank-xdg-for-taskrc-yaml", func(t *testing.T) {
+		home := t.TempDir()
+		nativeCfg := filepath.Join(home, "Library", "Application Support")
+		xdgCfg := filepath.Join(home, ".config")
+		writeFile(filepath.Join(xdgCfg, "task", "taskrc.yaml"))
+
+		got := buildFastGateEnv([]string{"HOME=" + home, "XDG_CONFIG_HOME=   "}, nativeCfg, home)
+		vals := getXDG(got)
+		if len(vals) != 1 || vals[0] != xdgCfg {
+			t.Fatalf("XDG_CONFIG_HOME=%v, want single [%q]", vals, xdgCfg)
+		}
+	})
+
+	t.Run("preserves-explicit-xdg", func(t *testing.T) {
+		home := t.TempDir()
+		nativeCfg := filepath.Join(home, "Library", "Application Support")
+		xdgCfg := filepath.Join(home, ".config")
+		writeFile(filepath.Join(xdgCfg, "task", "taskrc.yml"))
+
+		got := buildFastGateEnv([]string{"XDG_CONFIG_HOME=/custom/cfg"}, nativeCfg, home)
+		vals := getXDG(got)
+		if len(vals) != 1 || vals[0] != "/custom/cfg" {
+			t.Fatalf("XDG_CONFIG_HOME=%v, want [\"/custom/cfg\"]", vals)
+		}
+	})
+
+	t.Run("skips-when-native-user-config-has-taskrc", func(t *testing.T) {
+		home := t.TempDir()
+		nativeCfg := filepath.Join(home, "Library", "Application Support")
+		xdgCfg := filepath.Join(home, ".config")
+		writeFile(filepath.Join(xdgCfg, "task", "taskrc.yml"))
+		writeFile(filepath.Join(nativeCfg, "task", "taskrc.yml"))
+
+		got := buildFastGateEnv([]string{"HOME=" + home}, nativeCfg, home)
+		if vals := getXDG(got); len(vals) != 0 {
+			t.Fatalf("must not shadow native taskrc; got XDG_CONFIG_HOME=%v", vals)
+		}
+	})
+
+	t.Run("skips-when-xdg-equals-user-config-dir", func(t *testing.T) {
+		home := t.TempDir()
+		xdgCfg := filepath.Join(home, ".config")
+		writeFile(filepath.Join(xdgCfg, "task", "taskrc.yml"))
+
+		got := buildFastGateEnv([]string{"HOME=" + home}, xdgCfg, home)
+		if vals := getXDG(got); len(vals) != 0 {
+			t.Fatalf("unnecessary injection when UserConfigDir already equals ~/.config; got %v", vals)
+		}
+	})
+
+	t.Run("skips-when-no-xdg-taskrc-exists", func(t *testing.T) {
+		home := t.TempDir()
+		nativeCfg := filepath.Join(home, "Library", "Application Support")
+
+		got := buildFastGateEnv([]string{"HOME=" + home}, nativeCfg, home)
+		if vals := getXDG(got); len(vals) != 0 {
+			t.Fatalf("must not inject without ~/.config/task/taskrc.{yml,yaml}; got %v", vals)
+		}
+	})
+}
