@@ -23,7 +23,7 @@ Or install from a local checkout with `task install` (builds `bin/plumb` and sym
 
 ## Usage
 
-Pass flags before paths. Run `plumb --help` for the pack list.
+Run `plumb --help` for the grouped command and pack list, or `plumb <command> --help` for subcommand flags.
 
 ```sh
 # Full-repo auto-detecting audit (all applicable packs + single-pass secrets)
@@ -49,6 +49,15 @@ plumb report .
 plumb taskfile .
 
 plumb doctor [pack...]
+plumb version
+```
+
+### Shell completions & Usage spec
+
+`plumb` exports a [Usage](https://usage.jdx.dev) KDL specification via `plumb --usage-spec` for completions, Markdown docs, and manpages (Cobra's built-in `plumb completion <bash|zsh|fish|powershell>` is also available):
+
+```sh
+usage generate completion zsh plumb --usage-cmd 'plumb --usage-spec'
 ```
 
 ### Exit codes

@@ -20,7 +20,7 @@ CLI / Stop hook  ──▶  scope resolution  ──▶  packs + engines  ──
 
 ### `cmd/plumb`
 
-Thin executable entrypoint. Resolves the build version, constructs the ordered slice of registered packs, injects the in-process secret scanner, and delegates to `internal/lint.Run`. Keeping `main` minimal lets CLI and hook behavior be tested end-to-end in-process under `internal/lint`.
+Thin executable entrypoint. Resolves the build version, constructs the ordered slice of registered packs, injects the in-process secret scanner, and delegates to `internal/lint.App.Run`. Keeping `main` minimal lets CLI and hook behavior be tested end-to-end in-process under `internal/lint`.
 
 ### `internal/diag`
 
@@ -30,7 +30,7 @@ Defines the shared `Diagnostic` record (`Path`, `Line`, `Col`, `RuleID`, `Severi
 
 Owns CLI dispatch, pack contracts, Git diff scoping, and the agent Stop-hook adapter:
 
-- **`cli.go`** — dispatches `audit`, `check`, `hook`, `doctor`, and per-pack subcommands (`plumb <pack> ...`), enforces mutually exclusive file/diff scopes, filters diff-scoped files by each pack's repo-relative `SkipDir` predicate, centralizes single-pass secret scanning for `audit`, and maps `Reporter` state to exit codes.
+- **`cli.go`** — builds the Cobra command tree (`audit`, `check`, `hook`, `doctor`, `version`, and dynamically registered per-pack subcommands), exports the Usage KDL spec via `--usage-spec` (`cobra_usage`), enforces fail-closed subcommand/flag/scope validation, filters diff-scoped files by each pack's repo-relative `SkipDir` predicate, centralizes single-pass secret scanning for `audit`, and maps `Reporter` state to exit codes.
 - **`pack.go`** — defines ordered pack descriptors with command metadata, directory-skip predicates, directory validation and batch file checks. `DiffContext` carries a Git baseline for scoped checks. Direct pack invocations share target selection and file scanning. Directory checks control when to scan secrets, while audit owns one central scan.
 - **`scope.go`** — resolves `--changed` (uncommitted tracked edits plus untracked non-ignored files, including unborn `HEAD`) and `--branch <ref>` (merge-base diff) via `git`.
 - **`transcript.go`** — stateless, streaming JSONL reader (no line-length cap) that extracts the latest human user-turn start timestamp from Antigravity, Codex, and Claude Code transcripts.

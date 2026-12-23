@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"os"
 	"runtime/debug"
 
@@ -30,20 +29,23 @@ func resolveVersion() string {
 }
 
 func main() {
-	if len(os.Args) == 2 && (os.Args[1] == "version" || os.Args[1] == "--version" || os.Args[1] == "-v") {
-		fmt.Println("plumb", resolveVersion())
-		return
+	app := lint.App{
+		Version: resolveVersion(),
+		Packs: []lint.Pack{
+			biome.Pack,
+			dbt.Pack,
+			dlt.Pack,
+			mise.Pack,
+			openspec.Pack,
+			python.Pack,
+			report.Pack,
+			taskfile.New(),
+		},
+		BuiltinTools: []string{"cue", "betterleaks"},
+		ScanSecrets:  engine.ScanSecrets,
+		Stdin:        os.Stdin,
+		Stdout:       os.Stdout,
+		Stderr:       os.Stderr,
 	}
-	packs := []lint.Pack{
-		biome.Pack,
-		dbt.Pack,
-		dlt.Pack,
-		mise.Pack,
-		openspec.Pack,
-		python.Pack,
-		report.Pack,
-		taskfile.New(),
-	}
-	inProcess := []string{"cue", "betterleaks"}
-	os.Exit(lint.Run(os.Args[1:], packs, inProcess, engine.ScanSecrets, os.Stdin, os.Stdout, os.Stderr))
+	os.Exit(app.Run(os.Args[1:]))
 }

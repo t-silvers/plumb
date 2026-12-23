@@ -3,7 +3,6 @@ package lint
 import (
 	"bytes"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"maps"
@@ -13,94 +12,304 @@ import (
 	"slices"
 	"strings"
 
+	cobra_usage "github.com/jdx/usage/integrations/cobra"
+	"github.com/spf13/cobra"
+
 	"github.com/t-silvers/plumb/internal/diag"
+)
+
+const (
+	groupCore  = "core"
+	groupPacks = "packs"
 )
 
 // SecretScanner scans a single file or directory for secrets and emits diagnostics into r.
 type SecretScanner func(path string, r *diag.Reporter) error
 
+// App configures an executable plumb CLI invocation for both cmd/plumb and in-process tests.
+type App struct {
+	Version      string
+	Packs        []Pack
+	BuiltinTools []string
+	ScanSecrets  SecretScanner
+	Stdin        io.Reader
+	Stdout       io.Writer
+	Stderr       io.Writer
+}
+
+type exitError struct {
+	code int
+	err  error
+}
+
+func (e *exitError) Error() string {
+	if e.err != nil {
+		return e.err.Error()
+	}
+	return ""
+}
+
+func (e *exitError) Unwrap() error { return e.err }
+
 // Run executes the plumb CLI and returns an exit code (0 clean/advisory-only, 1 error findings, 2 error).
 func Run(args []string, packs []Pack, builtinTools []string, scanSecrets SecretScanner, stdin io.Reader, stdout, stderr io.Writer) int {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		printUsage(stderr, packs)
-		if len(args) == 0 {
-			return 2
-		}
+	return App{
+		Packs:        packs,
+		BuiltinTools: builtinTools,
+		ScanSecrets:  scanSecrets,
+		Stdin:        stdin,
+		Stdout:       stdout,
+		Stderr:       stderr,
+	}.Run(args)
+}
+
+// Run executes the configured CLI app against args and returns the process exit code.
+func (a App) Run(args []string) int {
+	if a.Version == "" {
+		a.Version = "dev"
+	}
+	if a.Stdout == nil {
+		a.Stdout = io.Discard
+	}
+	if a.Stderr == nil {
+		a.Stderr = io.Discard
+	}
+
+	root := newRootCmd(a)
+	if len(args) == 1 && args[0] == "--usage-spec" {
+		fmt.Fprint(a.Stdout, cobra_usage.Generate(root))
 		return 0
 	}
 
-	name, args := args[0], args[1:]
-	switch name {
-	case "hook":
-		return runHook(args, packs, scanSecrets, stdin, stdout, stderr)
-	case "doctor":
-		return runDoctor(args, packs, builtinTools, stdout, stderr)
-	}
-	p := lookupPack(packs, name)
-	if p == nil && name != "check" && name != "audit" {
-		fmt.Fprintf(stderr, "error: unknown command %q\n", name)
-		printUsage(stderr, packs)
+	root.InitDefaultHelpFlag()
+	root.InitDefaultVersionFlag()
+	if len(args) == 0 {
+		fmt.Fprint(a.Stderr, root.UsageString())
 		return 2
 	}
 
-	flags := flag.NewFlagSet("plumb "+name, flag.ContinueOnError)
-	flags.SetOutput(stderr)
-	jsonOut := flags.Bool("json", false, "emit diagnostics as JSON")
-	var opts DirOptions
+	root.InitDefaultCompletionCmd(args...)
+	root.SetHelpCommand(newHelpCmd(root))
+	attachSubcommandGuards(root, a.Stderr)
+	root.SetArgs(args)
+	err := root.Execute()
+	if err == nil {
+		return 0
+	}
+	var exitErr *exitError
+	if errors.As(err, &exitErr) {
+		if exitErr.err != nil {
+			fmt.Fprintf(a.Stderr, "error: %v\n", exitErr.err)
+		}
+		return exitErr.code
+	}
+	fmt.Fprintf(a.Stderr, "error: %v\n", err)
+	return 2
+}
+
+func newRootCmd(app App) *cobra.Command {
+	root := &cobra.Command{
+		Use:           "plumb",
+		Short:         "Fast CLI for project-level config, AST, secret, and runtime invariants",
+		Version:       app.Version,
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		CompletionOptions: cobra.CompletionOptions{
+			HiddenDefaultCmd: true,
+		},
+	}
+	root.SetOut(app.Stdout)
+	root.SetErr(app.Stderr)
+	if app.Stdin != nil {
+		root.SetIn(app.Stdin)
+	}
+	root.SetVersionTemplate("plumb {{.Version}}\n")
+	root.SetUsageTemplate(strings.Replace(root.UsageTemplate(), "{{if .Runnable}}", "{{if and .Runnable (not .HasAvailableSubCommands)}}", 1))
+	root.AddGroup(
+		&cobra.Group{ID: groupCore, Title: "Core Commands:"},
+		&cobra.Group{ID: groupPacks, Title: "Rule Packs:"},
+	)
+
+	root.AddCommand(
+		newAuditCmd(app),
+		newCheckCmd(app),
+		newHookCmd(app),
+		newDoctorCmd(app),
+		newVersionCmd(app),
+	)
+	for _, p := range app.Packs {
+		root.AddCommand(newPackCmd(p, app))
+	}
+	return root
+}
+
+// attachSubcommandGuards makes non-runnable subcommand containers (such as root,
+// `plumb hook`, and `plumb completion`) fail closed with exit 2 on missing or
+// unknown subcommands while keeping them non-runnable for cobra_usage (which
+// emits subcommand_required=#true).
+func attachSubcommandGuards(cmd *cobra.Command, stderr io.Writer) {
+	if cmd.HasAvailableSubCommands() && !cmd.Runnable() {
+		cmd.RunE = func(c *cobra.Command, args []string) error {
+			if len(args) > 0 {
+				return fmt.Errorf("unknown command %q for %q", args[0], c.CommandPath())
+			}
+			fmt.Fprint(stderr, c.UsageString())
+			return &exitError{code: 2}
+		}
+	}
+	for _, sub := range cmd.Commands() {
+		attachSubcommandGuards(sub, stderr)
+	}
+}
+
+func newHelpCmd(root *cobra.Command) *cobra.Command {
+	return &cobra.Command{
+		Use:   "help [command]",
+		Short: "Help about any command",
+		RunE: func(_ *cobra.Command, args []string) error {
+			if len(args) == 0 {
+				return root.Help()
+			}
+			cmd, remaining, err := root.Find(args)
+			if err != nil {
+				return err
+			}
+			if len(remaining) > 0 {
+				return fmt.Errorf("unknown help topic %q", strings.Join(args, " "))
+			}
+			cmd.InitDefaultHelpFlag()
+			return cmd.Help()
+		},
+	}
+}
+
+func newAuditCmd(app App) *cobra.Command {
+	var jsonOut, noSecrets bool
+	cmd := &cobra.Command{
+		Use:     "audit [dir]",
+		Short:   "Auto-detect and run all applicable packs across a directory",
+		GroupID: groupCore,
+		RunE: func(_ *cobra.Command, args []string) error {
+			r := diag.NewReporter()
+			scan := app.ScanSecrets
+			if noSecrets {
+				scan = nil
+			}
+			if err := runAudit(args, app.Packs, scan, r); err != nil {
+				return err
+			}
+			return finishErr(r, jsonOut, app.Stdout)
+		},
+	}
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Emit diagnostics as JSON")
+	cmd.Flags().BoolVar(&noSecrets, "no-secrets", false, "Skip Betterleaks secret scan")
+	return cmd
+}
+
+func newCheckCmd(app App) *cobra.Command {
+	var jsonOut, secrets, changed bool
 	var branch string
-	var changed, secrets, noSecrets bool
-	if name == "check" {
-		flags.BoolVar(&secrets, "secrets", false, "also scan files for secrets")
-		flags.StringVar(&branch, "branch", "", "check files changed since merge-base with base ref")
-		flags.BoolVar(&changed, "changed", false, "check uncommitted tracked and untracked files")
-	} else if name == "audit" || p.Secrets {
-		flags.BoolVar(&noSecrets, "no-secrets", false, "skip Betterleaks secret scan")
+	cmd := &cobra.Command{
+		Use:     "check [file]...",
+		Short:   "Check explicit files, --branch <ref>, or --changed",
+		GroupID: groupCore,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			r := diag.NewReporter()
+			var scan SecretScanner
+			if secrets {
+				scan = app.ScanSecrets
+			}
+			if err := runCheck(args, branch, cmd.Flags().Changed("branch"), changed, app.Packs, scan, r); err != nil {
+				return err
+			}
+			return finishErr(r, jsonOut, app.Stdout)
+		},
 	}
-	if name == "dlt" {
-		flags.StringVar(&opts.PipelinesDir, "pipelines-dir", "", "live dlt pipelines_dir for schema/state/GC checks")
-		flags.StringVar(&opts.DuckDB, "duckdb", "", "DuckDB file for timestamped dev_mode schema check")
-	}
-	if err := flags.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
-	}
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Emit diagnostics as JSON")
+	cmd.Flags().BoolVar(&secrets, "secrets", false, "Also scan files for secrets")
+	cmd.Flags().StringVar(&branch, "branch", "", "Check files changed since merge-base with base ref")
+	cmd.Flags().BoolVar(&changed, "changed", false, "Check uncommitted tracked and untracked files")
+	cmd.MarkFlagsMutuallyExclusive("branch", "changed")
+	return cmd
+}
 
-	r := diag.NewReporter()
-	var err error
-	if noSecrets || (name == "check" && !secrets) {
-		scanSecrets = nil
+func newDoctorCmd(app App) *cobra.Command {
+	packNames := make([]string, 0, len(app.Packs))
+	for _, p := range app.Packs {
+		packNames = append(packNames, p.Name)
 	}
-	switch name {
-	case "audit":
-		err = runAudit(flags.Args(), packs, scanSecrets, r)
-	case "check":
-		err = runCheck(flags.Args(), branch, changed, packs, scanSecrets, r)
-	default:
-		if p.Secrets {
-			opts.ScanSecrets = scanSecrets
-		}
-		err = p.RunTargets(flags.Args(), opts, r)
+	return &cobra.Command{
+		Use:       "doctor [pack]...",
+		Short:     "Check required and optional tools",
+		GroupID:   groupCore,
+		ValidArgs: packNames,
+		RunE: func(_ *cobra.Command, args []string) error {
+			return runDoctor(args, app.Packs, app.BuiltinTools, app.Stdout)
+		},
 	}
-	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return 2
+}
+
+func newVersionCmd(app App) *cobra.Command {
+	return &cobra.Command{
+		Use:     "version",
+		Short:   "Print plumb version",
+		GroupID: groupCore,
+		Args:    cobra.NoArgs,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			fmt.Fprintf(app.Stdout, "plumb %s\n", app.Version)
+			return nil
+		},
 	}
-	return finish(r, *jsonOut, stdout)
+}
+
+func newPackCmd(p Pack, app App) *cobra.Command {
+	var jsonOut, noSecrets bool
+	var opts DirOptions
+
+	use := p.Name + " [path]"
+	if p.Multiple {
+		use = p.Name + " [path]..."
+	}
+	cmd := &cobra.Command{
+		Use:     use,
+		Short:   p.Summary,
+		GroupID: groupPacks,
+		RunE: func(_ *cobra.Command, args []string) error {
+			r := diag.NewReporter()
+			runOpts := opts
+			if p.Secrets && !noSecrets {
+				runOpts.ScanSecrets = app.ScanSecrets
+			}
+			if err := p.RunTargets(args, runOpts, r); err != nil {
+				return err
+			}
+			return finishErr(r, jsonOut, app.Stdout)
+		},
+	}
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Emit diagnostics as JSON")
+	if p.Secrets {
+		cmd.Flags().BoolVar(&noSecrets, "no-secrets", false, "Skip Betterleaks secret scan")
+	}
+	if p.Name == "dlt" {
+		cmd.Flags().StringVar(&opts.PipelinesDir, "pipelines-dir", "", "Live dlt pipelines_dir for schema/state/GC checks")
+		cmd.Flags().StringVar(&opts.DuckDB, "duckdb", "", "DuckDB file for timestamped dev_mode schema check")
+		_ = cmd.MarkFlagDirname("pipelines-dir")
+		_ = cmd.MarkFlagFilename("duckdb", "duckdb")
+	}
+	return cmd
 }
 
 // Render only completed runs. Operational failures suppress partial findings.
-func finish(r *diag.Reporter, jsonOut bool, stdout io.Writer) int {
+func finishErr(r *diag.Reporter, jsonOut bool, stdout io.Writer) error {
 	if jsonOut {
 		_ = r.WriteJSON(stdout)
 	} else {
 		_ = r.WriteText(stdout, diag.TextOptions{})
 	}
 	if r.HasErrors() {
-		return 1
+		return &exitError{code: 1}
 	}
-	return 0
+	return nil
 }
 
 func lookupPack(packs []Pack, name string) *Pack {
@@ -114,7 +323,7 @@ func lookupPack(packs []Pack, name string) *Pack {
 
 func runAudit(args []string, packs []Pack, scanSecrets SecretScanner, r *diag.Reporter) error {
 	if len(args) > 1 {
-		return fmt.Errorf("expected at most one target directory (pass flags before the path): %v", args)
+		return fmt.Errorf("expected at most one target directory: %v", args)
 	}
 	target := "."
 	if len(args) == 1 {
@@ -233,12 +442,15 @@ func canonicalPath(path string) string {
 	return filepath.Clean(path)
 }
 
-func runCheck(files []string, branch string, changed bool, packs []Pack, scanSecrets SecretScanner, r *diag.Reporter) error {
+func runCheck(files []string, branch string, branchSet, changed bool, packs []Pack, scanSecrets SecretScanner, r *diag.Reporter) error {
+	if branchSet && strings.TrimSpace(branch) == "" {
+		return errors.New("--branch requires a non-empty base ref")
+	}
 	modes := 0
 	if len(files) > 0 {
 		modes++
 	}
-	if branch != "" {
+	if branchSet {
 		modes++
 	}
 	if changed {
@@ -252,7 +464,7 @@ func runCheck(files []string, branch string, changed bool, packs []Pack, scanSec
 	}
 	var diff DiffContext
 	var err error
-	if branch != "" {
+	if branchSet {
 		files, diff, err = branchFiles(branch)
 	} else if changed {
 		files, diff, err = changedFilesIn("")
@@ -263,15 +475,14 @@ func runCheck(files []string, branch string, changed bool, packs []Pack, scanSec
 	return checkFiles(files, diff, packs, scanSecrets, r)
 }
 
-func runDoctor(args []string, packs []Pack, builtinTools []string, stdout, stderr io.Writer) int {
+func runDoctor(args []string, packs []Pack, builtinTools []string, stdout io.Writer) error {
 	selected := packs
 	if len(args) > 0 {
 		selected = nil
 		for _, name := range args {
 			p := lookupPack(packs, name)
 			if p == nil {
-				fmt.Fprintf(stderr, "error: unknown pack %q\n", name)
-				return 2
+				return fmt.Errorf("unknown pack %q", name)
 			}
 			selected = append(selected, *p)
 		}
@@ -311,19 +522,7 @@ func runDoctor(args []string, packs []Pack, builtinTools []string, stdout, stder
 		fmt.Fprintf(stdout, "%-12s OK (%s)\n", tc.Name, ver)
 	}
 	if !ok {
-		return 2
+		return &exitError{code: 2}
 	}
-	return 0
-}
-
-func printUsage(w io.Writer, packs []Pack) {
-	fmt.Fprintln(w, "Usage: plumb <command> [flags] [args...]")
-	fmt.Fprintln(w, "\nCommands:")
-	fmt.Fprintln(w, "  audit [dir]       Auto-detect and run all applicable packs across a directory")
-	fmt.Fprintln(w, "  check <files...>  Check explicit files, --branch <ref>, or --changed")
-	fmt.Fprintln(w, "  hook stop         Agent Stop-hook adapter (--harness codex|antigravity|claude)")
-	for _, p := range packs {
-		fmt.Fprintf(w, "  %-17s %s\n", p.Name, p.Summary)
-	}
-	fmt.Fprintln(w, "  doctor [pack...]  Check required and optional tools")
+	return nil
 }

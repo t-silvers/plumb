@@ -239,9 +239,12 @@ func TestDLTMissingConfigAndImportFallback(t *testing.T) {
 	}
 	assertRulesAndHints(t, r)
 
-	// Flags placed after a positional path fail closed instead of silently dropping.
-	if code := lint.Run([]string{"dlt", tmp, "--pipelines-dir", tmp}, []lint.Pack{pack}, nil, nil, nil, io.Discard, io.Discard); code != 2 {
-		t.Fatal("expected error when flags follow positional target path")
+	// Flags placed after a positional path are parsed normally, while extra positional targets fail closed.
+	if code := lint.Run([]string{"dlt", tmp, "--no-secrets", "--pipelines-dir", tmp}, []lint.Pack{pack}, nil, nil, nil, io.Discard, io.Discard); code != 1 {
+		t.Fatalf("expected flags after positional path to run pack check (exit 1 for missing config), got %d", code)
+	}
+	if code := lint.Run([]string{"dlt", tmp, tmp}, []lint.Pack{pack}, nil, nil, nil, io.Discard, io.Discard); code != 2 {
+		t.Fatalf("expected error on multiple positional targets, got %d", code)
 	}
 }
 

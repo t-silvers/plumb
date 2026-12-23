@@ -103,7 +103,7 @@ func TestCLICheckHookAndDoctor(t *testing.T) {
 	if code := lint.Run([]string{"dlt", "--bogus-flag"}, packs, inProcess, engine.ScanSecrets, nil, &out, &errBuf); code != 2 {
 		t.Fatalf("expected exit 2 on bad pack flag, got %d", code)
 	}
-	if count := strings.Count(errBuf.String(), "flag provided but not defined"); count != 1 {
+	if count := strings.Count(errBuf.String(), "unknown flag: --bogus-flag"); count != 1 {
 		t.Fatalf("expected bad pack flag error printed once, got count=%d stderr=%q", count, errBuf.String())
 	}
 }
@@ -225,7 +225,7 @@ func TestCLIJSONOutputCheckAndPacks(t *testing.T) {
 		t.Fatalf("unexpected error diagnostics: %+v", errDiags)
 	}
 
-	// Pack subcommands support --json (clean, advisory-only, and error) and advertise -json in --help.
+	// Pack subcommands support --json (clean, advisory-only, and error) and advertise --json in --help.
 	out.Reset()
 	errBuf.Reset()
 	code = lint.Run([]string{"mise", "--json", tmp}, packs, inProcess, engine.ScanSecrets, nil, &out, &errBuf)
@@ -258,8 +258,8 @@ func TestCLIJSONOutputCheckAndPacks(t *testing.T) {
 	out.Reset()
 	errBuf.Reset()
 	code = lint.Run([]string{"dlt", "--help"}, packs, inProcess, engine.ScanSecrets, nil, &out, &errBuf)
-	if code != 0 || !strings.Contains(errBuf.String(), "-json") {
-		t.Fatalf("plumb dlt --help should advertise -json flag: code=%d stderr=%q", code, errBuf.String())
+	if code != 0 || !strings.Contains(out.String(), "--json") || errBuf.Len() != 0 {
+		t.Fatalf("plumb dlt --help should advertise --json flag on stdout: code=%d out=%q stderr=%q", code, out.String(), errBuf.String())
 	}
 }
 
@@ -732,5 +732,136 @@ func TestCLIDiffModesRespectPackSkipDir(t *testing.T) {
 	writeHookFile(t, filepath.Join(tmp, ".github", "workflows", "ci.yml"), "env:\n  TOKEN: "+fakePAT+"\n")
 	if code, out, errStr := run("check", "--changed", "--secrets"); code != 1 || !strings.Contains(out, "secrets/github-pat") || errStr != "" {
 		t.Fatalf("check --changed --secrets should catch secret in .github/: code=%d out=%q err=%q", code, out, errStr)
+	}
+}
+
+func TestCLICobraFeaturesAndUsageSpec(t *testing.T) {
+	allPacks := []lint.Pack{
+		biome.Pack, dbt.Pack, dlt.Pack, mise.Pack,
+		openspec.Pack, python.Pack, report.Pack, taskfile.New(),
+	}
+	runApp := func(args ...string) (int, string, string) {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		code := lint.App{
+			Version:      "v0.9.0",
+			Packs:        allPacks,
+			BuiltinTools: []string{"cue", "betterleaks"},
+			ScanSecrets:  engine.ScanSecrets,
+			Stdout:       &out,
+			Stderr:       &errBuf,
+		}.Run(args)
+		return code, out.String(), errBuf.String()
+	}
+
+	// Version subcommand and flags all emit the configured build version.
+	for _, args := range [][]string{{"version"}, {"--version"}, {"-v"}} {
+		if code, out, errStr := runApp(args...); code != 0 || out != "plumb v0.9.0\n" || errStr != "" {
+			t.Fatalf("%v: code=%d out=%q err=%q", args, code, out, errStr)
+		}
+	}
+
+	// Missing command, unknown commands, flag edge cases, completion/help misuse,
+	// missing --harness, extra hook stop args, and empty --branch all fail closed (exit 2).
+	tmp := t.TempDir()
+	cleanMise := filepath.Join(tmp, "mise.toml")
+	writeHookFile(t, cleanMise, "[vars]\ndata_dir = \"{{ config_root }}/data\"\n")
+
+	for _, tc := range []struct {
+		args    []string
+		wantErr string
+	}{
+		{nil, "Flags:"},
+		{[]string{}, "Usage:"},
+		{[]string{""}, `unknown command "" for "plumb"`},
+		{[]string{"--"}, "Usage:"},
+		{[]string{"--", "bogus"}, `unknown command "bogus" for "plumb"`},
+		{[]string{"--version=false"}, "Usage:"},
+		{[]string{"--help=false"}, "Usage:"},
+		{[]string{"-v", "bogus"}, `unknown command "bogus" for "plumb"`},
+		{[]string{"--version", "audit"}, "unknown flag: --version"},
+		{[]string{"--version", "foo", "bar"}, `unknown command "foo" for "plumb"`},
+		{[]string{"bogus"}, `unknown command "bogus"`},
+		{[]string{"hook"}, "Usage:"},
+		{[]string{"hook", "bogus"}, `unknown command "bogus" for "plumb hook"`},
+		{[]string{"hook", "--", "stop"}, `unknown command "stop" for "plumb hook"`},
+		{[]string{"hook", "stop"}, `required flag(s) "harness" not set`},
+		{[]string{"hook", "stop", "--harness", "codex", "extra"}, `unknown command "extra" for "plumb hook stop"`},
+		{[]string{"completion"}, "Usage:"},
+		{[]string{"completion", "bogus"}, `unknown command "bogus" for "plumb completion"`},
+		{[]string{"help", "bogus"}, `unknown command "bogus" for "plumb"`},
+		{[]string{"help", "hook", "bogus"}, `unknown help topic "hook bogus"`},
+		{[]string{"help", "check", "extra"}, `unknown help topic "check extra"`},
+		{[]string{"help", ""}, `unknown help topic ""`},
+		{[]string{"check", "--branch", "", cleanMise}, "--branch requires a non-empty base ref"},
+		{[]string{"check", "--branch", ""}, "--branch requires a non-empty base ref"},
+	} {
+		if code, out, errStr := runApp(tc.args...); code != 2 || out != "" || !strings.Contains(errStr, tc.wantErr) {
+			t.Fatalf("%v: want exit 2 containing %q, got code=%d out=%q err=%q", tc.args, tc.wantErr, code, out, errStr)
+		}
+	}
+
+	// Valid completion subcommand succeeds on stdout.
+	if code, out, errStr := runApp("completion", "zsh"); code != 0 || !strings.Contains(out, "#compdef plumb") || errStr != "" {
+		t.Fatalf("completion zsh failed: code=%d len=%d err=%q", code, len(out), errStr)
+	}
+
+	// Help on root, subcommands, and via `help` writes to stdout, exits 0,
+	// and never advertises a spurious `[flags]` usage line on subcommand containers.
+	for _, args := range [][]string{
+		{"--help"}, {"-h"}, {"help"}, {"help", "check"}, {"help", "hook"}, {"help", "hook", "stop"},
+		{"hook", "--help"}, {"completion", "--help"}, {"doctor", "--help"},
+	} {
+		code, out, errStr := runApp(args...)
+		if code != 0 || !strings.Contains(out, "Usage:") || errStr != "" {
+			t.Fatalf("%v: code=%d out=%q err=%q", args, code, out, errStr)
+		}
+		for _, forbid := range []string{"plumb [flags]", "plumb hook [flags]", "plumb completion [flags]"} {
+			if strings.Contains(out, forbid) {
+				t.Errorf("%v unexpectedly advertised %q:\n%s", args, forbid, out)
+			}
+		}
+	}
+
+	// Flags placed after positional paths and `--` flag terminators work normally.
+	if code, out, errStr := runApp("check", cleanMise, "--json"); code != 0 || strings.TrimSpace(out) != "[]" || errStr != "" {
+		t.Fatalf("flags after path in check failed: code=%d out=%q err=%q", code, out, errStr)
+	}
+	if code, out, errStr := runApp("mise", tmp, "--json"); code != 0 || strings.TrimSpace(out) != "[]" || errStr != "" {
+		t.Fatalf("flags after path in pack command failed: code=%d out=%q err=%q", code, out, errStr)
+	}
+	dashFile := filepath.Join(tmp, "-weird.txt")
+	writeHookFile(t, dashFile, "hello\n")
+	t.Chdir(tmp)
+	if code, out, errStr := runApp("check", "--json", "--", "-weird.txt"); code != 0 || strings.TrimSpace(out) != "[]" || errStr != "" {
+		t.Fatalf("check -- -weird.txt failed: code=%d out=%q err=%q", code, out, errStr)
+	}
+
+	// Nil I/O writers/reader on App do not panic.
+	if code := (lint.App{Version: "v0.9.0", Packs: allPacks}).Run([]string{"version"}); code != 0 {
+		t.Fatalf("App with nil streams failed on version: code=%d", code)
+	}
+
+	// --usage-spec emits a complete Usage KDL specification for completions and docs.
+	code, spec, errStr := runApp("--usage-spec")
+	if code != 0 || errStr != "" {
+		t.Fatalf("--usage-spec failed: code=%d err=%q", code, errStr)
+	}
+	for _, want := range []string{
+		"name plumb",
+		"bin plumb",
+		`version "v0.9.0"`,
+		"cmd audit",
+		"cmd check",
+		`arg "[file]…" required=#false var=#true`,
+		"cmd hook subcommand_required=#true",
+		`flag --harness help="Target harness protocol (codex, antigravity, claude)" required=#true`,
+		"cmd doctor",
+		`choice "python"`,
+		"cmd taskfile",
+	} {
+		if !strings.Contains(spec, want) {
+			t.Errorf("--usage-spec missing %q:\n%s", want, spec)
+		}
 	}
 }

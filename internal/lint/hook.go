@@ -3,13 +3,13 @@ package lint
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 	"time"
+
+	"github.com/spf13/cobra"
 
 	"github.com/t-silvers/plumb/internal/diag"
 )
@@ -38,32 +38,37 @@ type stopHookDecision struct {
 	Reason   string `json:"reason,omitempty"`
 }
 
-func runHook(args []string, packs []Pack, scanSecrets SecretScanner, stdin io.Reader, stdout, stderr io.Writer) int {
-	if len(args) == 0 || args[0] != "stop" {
-		fmt.Fprintln(stderr, "Usage: plumb hook stop --harness <codex|antigravity|claude>")
-		return 2
+func newHookCmd(app App) *cobra.Command {
+	hookCmd := &cobra.Command{
+		Use:     "hook",
+		Short:   "Agent lifecycle hook adapters",
+		GroupID: groupCore,
 	}
 
-	flags := flag.NewFlagSet("plumb hook stop", flag.ContinueOnError)
-	flags.SetOutput(stderr)
-	harness := flags.String("harness", "", "target harness protocol (codex, antigravity, claude)")
-	if err := flags.Parse(args[1:]); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
+	var harness string
+	stopCmd := &cobra.Command{
+		Use:   "stop",
+		Short: "Run Stop-hook checks on turn-modified files",
+		Args:  cobra.NoArgs,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			switch harness {
+			case "codex", "claude", "antigravity":
+			default:
+				return fmt.Errorf("unsupported --harness %q (expected codex, antigravity, or claude)", harness)
+			}
+			decision := stopDecision(harness, app.Packs, app.ScanSecrets, app.Stdin, app.Stderr)
+			_ = json.NewEncoder(app.Stdout).Encode(decision)
+			return nil
+		},
 	}
+	stopCmd.Flags().StringVar(&harness, "harness", "", "Target harness protocol (codex, antigravity, claude)")
+	_ = stopCmd.MarkFlagRequired("harness")
+	_ = stopCmd.RegisterFlagCompletionFunc("harness", func(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
+		return []string{"codex", "antigravity", "claude"}, cobra.ShellCompDirectiveNoFileComp
+	})
 
-	switch *harness {
-	case "codex", "claude", "antigravity":
-	default:
-		fmt.Fprintf(stderr, "error: unsupported --harness %q (expected codex, antigravity, or claude)\n", *harness)
-		return 2
-	}
-
-	decision := stopDecision(*harness, packs, scanSecrets, stdin, stderr)
-	_ = json.NewEncoder(stdout).Encode(decision)
-	return 0
+	hookCmd.AddCommand(stopCmd)
+	return hookCmd
 }
 
 func bypassEnabled(name string) bool {

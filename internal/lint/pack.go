@@ -63,7 +63,7 @@ type DirOptions struct {
 // command accepts directories and treats a missing path as an invocation error.
 func (p Pack) RunTargets(targets []string, opts DirOptions, r *diag.Reporter) error {
 	if !p.Multiple && len(targets) > 1 {
-		return fmt.Errorf("expected at most one target path (pass flags before the path): %v", targets)
+		return fmt.Errorf("expected at most one target path: %v", targets)
 	}
 	if len(targets) == 0 {
 		targets = []string{"."}

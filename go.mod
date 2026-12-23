@@ -5,6 +5,8 @@ go 1.27.3
 require (
 	cuelang.org/go v0.18.0
 	github.com/betterleaks/betterleaks/v2 v2.0.0-rc.18
+	github.com/jdx/usage/integrations/cobra v0.0.0-20261223014935-8f21a8ef63dc
+	github.com/spf13/cobra v1.10.2
 	github.com/tidwall/jsonc v0.3.4
 	go.yaml.in/yaml/v3 v3.0.6
 	mvdan.cc/sh/v3 v3.15.0
@@ -26,6 +28,7 @@ require (
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/hashicorp/go-version v1.7.0 // indirect
 	github.com/hashicorp/golang-lru/v2 v2.0.7 // indirect
+	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/klauspost/compress v1.19.2 // indirect
 	github.com/klauspost/pgzip v1.2.6 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect
@@ -40,6 +43,7 @@ require (
 	github.com/rrethy/ahocorasick v1.0.0 // indirect
 	github.com/sorairolake/lzip-go v0.3.8 // indirect
 	github.com/spf13/afero v1.15.0 // indirect
+	github.com/spf13/pflag v1.1.0 // indirect
 	github.com/ulikunitz/xz v0.5.15 // indirect
 	go4.org v0.0.0-20260112195520-a5071408f32f // indirect
 	golang.org/x/net v0.63.0 // indirect
