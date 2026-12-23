@@ -39,6 +39,7 @@ var Pack = lint.Pack{
 	Tools: []lint.ToolCheck{
 		{Name: "ast-grep", VersionArg: "--version", InstallHint: "mise use -g ast-grep"},
 	},
+	SkipDir:    engine.HiddenOrGenerated,
 	CheckDir:   checkDir,
 	CheckFiles: checkFiles,
 }

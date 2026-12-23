@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -157,8 +158,19 @@ func checkFiles(files []string, diff DiffContext, packs []Pack, scanSecrets Secr
 	if len(existing) == 0 {
 		return nil
 	}
+	var relDirs [][]string
+	if diff.RepoRoot != "" {
+		relDirs = repoRelativeDirSegments(diff.RepoRoot, existing)
+	}
 	for _, p := range packs {
-		if err := p.CheckFiles(existing, diff, r); err != nil {
+		packFiles := existing
+		if relDirs != nil && p.SkipDir != nil {
+			packFiles = filterSkippedFiles(existing, relDirs, p.SkipDir)
+			if len(packFiles) == 0 {
+				continue
+			}
+		}
+		if err := p.CheckFiles(packFiles, diff, r); err != nil {
 			return fmt.Errorf("(%s): %w", p.Name, err)
 		}
 	}
@@ -170,6 +182,55 @@ func checkFiles(files []string, diff DiffContext, packs []Pack, scanSecrets Secr
 		}
 	}
 	return nil
+}
+
+func repoRelativeDirSegments(repoRoot string, paths []string) [][]string {
+	absRoot, err := filepath.Abs(repoRoot)
+	if err != nil {
+		absRoot = filepath.Clean(repoRoot)
+	}
+	var canonRoot string
+	out := make([][]string, len(paths))
+	for i, path := range paths {
+		absPath, err := filepath.Abs(path)
+		if err != nil {
+			continue
+		}
+		dir := filepath.Dir(absPath)
+		rel, err := filepath.Rel(absRoot, dir)
+		if err != nil || !filepath.IsLocal(rel) {
+			if canonRoot == "" {
+				canonRoot = canonicalPath(absRoot)
+			}
+			rel, err = filepath.Rel(canonRoot, canonicalPath(dir))
+			if err != nil || !filepath.IsLocal(rel) {
+				continue
+			}
+		}
+		if rel == "." || rel == "" {
+			continue
+		}
+		out[i] = strings.Split(filepath.ToSlash(rel), "/")
+	}
+	return out
+}
+
+func filterSkippedFiles(paths []string, relDirs [][]string, skip func(string) bool) []string {
+	var out []string
+	for i, path := range paths {
+		if slices.ContainsFunc(relDirs[i], skip) {
+			continue
+		}
+		out = append(out, path)
+	}
+	return out
+}
+
+func canonicalPath(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	return filepath.Clean(path)
 }
 
 func runCheck(files []string, branch string, changed bool, packs []Pack, scanSecrets SecretScanner, r *diag.Reporter) error {

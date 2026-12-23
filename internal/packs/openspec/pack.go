@@ -25,6 +25,7 @@ var Pack = lint.Pack{
 	Name:       "openspec",
 	Summary:    "Check OpenSpec project config and Taskfile strict-validation wiring",
 	Multiple:   true,
+	SkipDir:    engine.HiddenOrGenerated,
 	CheckDir:   checkDir,
 	CheckFiles: lint.EachFile(checkFile),
 }

@@ -33,6 +33,7 @@ var Pack = lint.Pack{
 	Tools: []lint.ToolCheck{
 		{Name: "ast-grep", VersionArg: "--version", InstallHint: "mise use -g ast-grep"},
 	},
+	SkipDir:    skipDir,
 	CheckDir:   checkDir,
 	CheckFiles: checkFiles,
 }
@@ -73,12 +74,14 @@ func checkConfig(path, matchPath string, diff lint.DiffContext, r *diag.Reporter
 	return nil
 }
 
+func skipDir(name string) bool {
+	return engine.IsSkippedDir(name) || name == "openspec" || (strings.HasPrefix(name, ".") && name != ".habit-hooks")
+}
+
 func checkDir(target string, opts lint.DirOptions, r *diag.Reporter) error {
 	hasProject := false
 	hasPy := false
-	err := engine.WalkFiles(target, func(name string) bool {
-		return engine.IsSkippedDir(name) || name == "openspec" || (strings.HasPrefix(name, ".") && name != ".habit-hooks")
-	}, func(p string, d fs.DirEntry) error {
+	err := engine.WalkFiles(target, skipDir, func(p string, d fs.DirEntry) error {
 		hasProject = hasProject || d.Name() == "pyproject.toml"
 		hasPy = hasPy || filepath.Ext(d.Name()) == ".py"
 		return checkConfig(p, p, lint.DiffContext{}, r)

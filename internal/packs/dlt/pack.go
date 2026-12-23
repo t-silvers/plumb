@@ -44,6 +44,7 @@ var Pack = lint.Pack{
 		{Name: "ast-grep", VersionArg: "--version", InstallHint: "mise use -g ast-grep"},
 		{Name: "duckdb", VersionArg: "--version", InstallHint: "mise use -g duckdb", Optional: true},
 	},
+	SkipDir:    skipDir,
 	CheckDir:   checkDir,
 	CheckFiles: checkFiles,
 }
@@ -106,9 +107,7 @@ func checkDir(target string, opts lint.DirOptions, r *diag.Reporter) error {
 	hasPy := false
 	var dltPyFiles []string
 
-	err = engine.WalkFiles(target, func(name string) bool {
-		return engine.IsSkippedDir(name) || (strings.HasPrefix(name, ".") && name != ".dlt")
-	}, func(p string, d fs.DirEntry) error {
+	err = engine.WalkFiles(target, skipDir, func(p string, d fs.DirEntry) error {
 		if d.Name() == "config.toml" && filepath.Base(filepath.Dir(p)) == ".dlt" {
 			hasConfig = true
 			if err := configRules.Validate(p, r); err != nil {
@@ -196,6 +195,10 @@ func checkPipelines(pipelinesDir string, r *diag.Reporter) error {
 		}
 	}
 	return nil
+}
+
+func skipDir(name string) bool {
+	return engine.IsSkippedDir(name) || (strings.HasPrefix(name, ".") && name != ".dlt")
 }
 
 func rulesFor(hasPipelines bool) string {

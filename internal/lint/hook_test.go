@@ -14,9 +14,14 @@ import (
 	"github.com/t-silvers/plumb/internal/diag"
 	"github.com/t-silvers/plumb/internal/engine"
 	"github.com/t-silvers/plumb/internal/lint"
+	"github.com/t-silvers/plumb/internal/packs/biome"
+	"github.com/t-silvers/plumb/internal/packs/dbt"
 	"github.com/t-silvers/plumb/internal/packs/dlt"
 	"github.com/t-silvers/plumb/internal/packs/mise"
+	"github.com/t-silvers/plumb/internal/packs/openspec"
 	"github.com/t-silvers/plumb/internal/packs/python"
+	"github.com/t-silvers/plumb/internal/packs/report"
+	"github.com/t-silvers/plumb/internal/packs/taskfile"
 )
 
 func gitRun(t *testing.T, dir string, args ...string) {
@@ -533,6 +538,100 @@ func TestHookStopTurnStartMtimeScoping(t *testing.T) {
 			}))
 			if code != 0 || resp["decision"] != "continue" || !strings.Contains(resp["reason"].(string), "mise/portable-path") {
 				t.Fatalf("fallback failed for %s: code=%d resp=%v", tp, code, resp)
+			}
+		}
+	})
+}
+
+func TestHookStopRespectsPackSkipDir(t *testing.T) {
+	packs := []lint.Pack{
+		biome.Pack, dbt.Pack, dlt.Pack, mise.Pack,
+		openspec.Pack, python.Pack, report.Pack, taskfile.New(),
+	}
+
+	t.Run("ignores mise lock sidecar pyproject while still scanning secrets in .github", func(t *testing.T) {
+		repo := initHookRepo(t)
+		lockDir := filepath.Join(repo, ".mise", "locks", "pypi-check-jsonschema", "0.40.0")
+		writeHookFile(t, filepath.Join(lockDir, "pyproject.toml"), "[project]\nname = \"mise-lock\"\nversion = \"0.1.0\"\ndependencies = [\"check-jsonschema==0.40.0\"]\n")
+		writeHookFile(t, filepath.Join(lockDir, "uv.lock"), "version = 1\nrevision = 3\n")
+
+		for _, harness := range []string{"antigravity", "codex"} {
+			if code, resp, errStr := runStopHook(t, packs, harness, `{"cwd":"`+repo+`"}`); code != 0 || len(resp) != 0 || errStr != "" {
+				t.Fatalf("harness=%s .mise/locks pyproject.toml must not block: code=%d resp=%v err=%q", harness, code, resp, errStr)
+			}
+		}
+
+		// Secret scanning in git-scoped mode still catches secrets inside tracked/untracked hidden dirs like .github/.
+		fakePAT := "ghp_" + "aB3dE5fG7hI9jK1mN3pQ5rS7tU9vW1xY3zA5"
+		writeHookFile(t, filepath.Join(repo, ".github", "workflows", "ci.yml"), "env:\n  GITHUB_TOKEN: "+fakePAT+"\n")
+		code, resp, errStr := runStopHook(t, packs, "antigravity", `{"cwd":"`+repo+`"}`)
+		reason, _ := resp["reason"].(string)
+		if code != 0 || resp["decision"] != "continue" || !strings.Contains(reason, "secrets/github-pat") || errStr != "" {
+			t.Fatalf("expected secret in .github/workflows/ci.yml to block: code=%d resp=%v err=%q", code, resp, errStr)
+		}
+	})
+
+	t.Run("checks root files and dotfiles even when repo lives inside a hidden outer directory", func(t *testing.T) {
+		t.Setenv("PLUMB_SKIP_STOP_HOOK", "")
+		t.Setenv("PLUMB_SKIP_FAST_GATE", "")
+		repo := filepath.Join(t.TempDir(), ".outer", "repo")
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, repo, "init", "-q", "-b", "main")
+		gitRun(t, repo, "config", "user.email", "test@example.com")
+		gitRun(t, repo, "config", "user.name", "Test")
+		writeHookFile(t, filepath.Join(repo, "mise.toml"), "[vars]\ndata_dir = \"{{ config_root }}/data\"\n")
+		gitRun(t, repo, "add", "mise.toml")
+		gitRun(t, repo, "commit", "-q", "-m", "base")
+
+		// .mise/locks sidecar inside hidden outer repo is still skipped.
+		writeHookFile(t, filepath.Join(repo, ".mise", "locks", "pypi-tool", "1.0.0", "pyproject.toml"), "[project]\nname = \"mise-lock\"\n")
+		if code, resp, errStr := runStopHook(t, packs, "antigravity", `{"cwd":"`+repo+`"}`); code != 0 || len(resp) != 0 || errStr != "" {
+			t.Fatalf("expected .mise/locks sidecar to pass in hidden outer dir: code=%d resp=%v err=%q", code, resp, errStr)
+		}
+
+		// Broken root pyproject.toml and root dotfile .mise.toml are still checked.
+		writeHookFile(t, filepath.Join(repo, "pyproject.toml"), "[project]\nname = \"demo\"\n")
+		writeHookFile(t, filepath.Join(repo, ".mise.toml"), "[env]\nDATA = \"/Users/alice/bad\"\n")
+		code, resp, errStr := runStopHook(t, packs, "antigravity", `{"cwd":"`+repo+`"}`)
+		reason, _ := resp["reason"].(string)
+		if code != 0 || resp["decision"] != "continue" || errStr != "" {
+			t.Fatalf("expected broken root files in hidden outer repo to block: code=%d resp=%v err=%q", code, resp, errStr)
+		}
+		for _, want := range []string{"python/ruff-config-required", "mise/portable-path"} {
+			if !strings.Contains(reason, want) {
+				t.Errorf("missing %q in stop-hook reason:\n%s", want, reason)
+			}
+		}
+	})
+
+	t.Run("preserves pack dot-dir allowlists and skips nested hidden ancestors", func(t *testing.T) {
+		repo := initHookRepo(t)
+
+		// Nested .habit-hooks under .mise is skipped because .mise is skipped.
+		writeHookFile(t, filepath.Join(repo, ".mise", ".habit-hooks", "config.toml"), "plugins = [\"python\"]\n")
+		if code, resp, errStr := runStopHook(t, packs, "codex", `{"cwd":"`+repo+`"}`); code != 0 || len(resp) != 0 || errStr != "" {
+			t.Fatalf("expected nested .mise/.habit-hooks/config.toml to be skipped: code=%d resp=%v err=%q", code, resp, errStr)
+		}
+
+		// Direct pack-allowed dot-dirs still block when invalid.
+		for _, tc := range []struct {
+			relPath, body, wantRule string
+		}{
+			{filepath.Join(".habit-hooks", "config.toml"), "plugins = [\"python\"]\n", "python/habit-hooks-files-required"},
+			{filepath.Join(".dlt", "config.toml"), "[runtime]\ndlthub_telemetry = true\n", "dlt/telemetry-disabled"},
+			{filepath.Join(".dbt", "profiles.yml"), "demo:\n  target: dev\n  outputs:\n    dev:\n      type: duckdb\n      path: /Users/alice/db.duckdb\n", "dbt/portable-path"},
+		} {
+			p := filepath.Join(repo, tc.relPath)
+			writeHookFile(t, p, tc.body)
+			code, resp, errStr := runStopHook(t, packs, "codex", `{"cwd":"`+repo+`"}`)
+			reason, _ := resp["reason"].(string)
+			if code != 0 || resp["decision"] != "block" || !strings.Contains(reason, tc.wantRule) || errStr != "" {
+				t.Fatalf("%s expected %s, got code=%d resp=%v err=%q", tc.relPath, tc.wantRule, code, resp, errStr)
+			}
+			if err := os.Remove(p); err != nil {
+				t.Fatal(err)
 			}
 		}
 	})

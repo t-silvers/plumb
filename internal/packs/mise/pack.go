@@ -21,6 +21,7 @@ var Pack = lint.Pack{
 	Name:       "mise",
 	Summary:    "Check committed mise*.toml configs",
 	Multiple:   true,
+	SkipDir:    engine.HiddenOrGenerated,
 	CheckDir:   checkDir,
 	CheckFiles: lint.EachFile(checkFile),
 }

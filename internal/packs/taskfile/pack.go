@@ -21,6 +21,7 @@ func New() lint.Pack {
 		Name:       "taskfile",
 		Summary:    "Check Go Task Taskfiles for semantic traps, included-file leakage, and style",
 		Multiple:   true,
+		SkipDir:    isSkippedDirName,
 		CheckDir:   resolver.checkDir,
 		CheckFiles: resolver.checkFiles,
 	}

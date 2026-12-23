@@ -21,6 +21,7 @@ var Pack = lint.Pack{
 	Name:       "dbt",
 	Summary:    "Check dbt profiles.yml portability, DuckLake persistence, secrets, and artifact gitignore",
 	Secrets:    true,
+	SkipDir:    skipDir,
 	CheckDir:   checkDir,
 	CheckFiles: lint.EachFile(checkFile),
 }
@@ -66,10 +67,12 @@ func checkDir(target string, opts lint.DirOptions, r *diag.Reporter) error {
 	return nil
 }
 
+func skipDir(name string) bool {
+	return name == "target" || name == "dbt_packages" || name == "logs" || engine.IsSkippedDir(name) || (strings.HasPrefix(name, ".") && name != ".dbt")
+}
+
 func discoverDBT(root string) (projects []string, profiles []string, err error) {
-	err = engine.WalkFiles(root, func(name string) bool {
-		return name == "target" || name == "dbt_packages" || name == "logs" || engine.IsSkippedDir(name) || (strings.HasPrefix(name, ".") && name != ".dbt")
-	}, func(p string, d fs.DirEntry) error {
+	err = engine.WalkFiles(root, skipDir, func(p string, d fs.DirEntry) error {
 		switch d.Name() {
 		case "dbt_project.yml":
 			projects = append(projects, filepath.Dir(p))

@@ -24,11 +24,15 @@ type DiffContext struct {
 
 // Pack describes a framework's CLI surface and its two checking operations.
 // File checks receive a whole batch so external tools can run once per ruleset.
+// When SkipDir is set, diff-scoped file runs (hook stop, --changed, --branch)
+// drop paths beneath matching repo-relative ancestor directories to stay aligned
+// with CheckDir walks while leaving explicit file arguments unfiltered.
 type Pack struct {
 	Name, Summary string
 	Tools         []ToolCheck
 	Multiple      bool
 	Secrets       bool
+	SkipDir       func(string) bool
 	CheckDir      func(string, DirOptions, *diag.Reporter) error
 	CheckFiles    FileCheck
 }

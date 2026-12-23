@@ -28,6 +28,7 @@ var Pack = lint.Pack{
 	Name:       "biome",
 	Summary:    "Check Biome configs (biome.json, biome.jsonc) for VCS ignore, includes, and exclusions",
 	Multiple:   true,
+	SkipDir:    skipDir,
 	CheckDir:   checkDir,
 	CheckFiles: lint.EachFile(checkFile),
 }
@@ -56,11 +57,13 @@ func isBiomeConfigName(base string) bool {
 	return base == "biome.json" || base == "biome.jsonc"
 }
 
+func skipDir(name string) bool {
+	return engine.HiddenOrGenerated(name) || name == "openspec" || name == "testdata"
+}
+
 func findBiomeConfigs(root string) ([]string, error) {
 	var out []string
-	err := engine.WalkFiles(root, func(name string) bool {
-		return engine.HiddenOrGenerated(name) || name == "openspec" || name == "testdata"
-	}, func(p string, d fs.DirEntry) error {
+	err := engine.WalkFiles(root, skipDir, func(p string, d fs.DirEntry) error {
 		if isBiomeConfigName(d.Name()) {
 			out = append(out, p)
 		}

@@ -641,3 +641,96 @@ func TestDoctorSelectionAndToolPriority(t *testing.T) {
 		t.Fatalf("first declaration: %d %q %q", code, out.String(), stderr.String())
 	}
 }
+
+func TestCLIDiffModesRespectPackSkipDir(t *testing.T) {
+	allPacks := []lint.Pack{
+		biome.Pack, dbt.Pack, dlt.Pack, mise.Pack,
+		openspec.Pack, python.Pack, report.Pack, taskfile.New(),
+	}
+	inProcess := []string{"cue", "betterleaks"}
+	tmp := t.TempDir()
+
+	git := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command("git", append([]string{"-C", tmp}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+	}
+	run := func(args ...string) (int, string, string) {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		code := lint.Run(args, allPacks, inProcess, engine.ScanSecrets, nil, &out, &errBuf)
+		return code, out.String(), errBuf.String()
+	}
+
+	writeHookFile(t, filepath.Join(tmp, "mise.toml"), "[vars]\ndata_dir = \"{{ config_root }}/data\"\n")
+	git("init", "-q", "-b", "main")
+	git("config", "user.email", "test@example.com")
+	git("config", "user.name", "Test")
+	git("add", "mise.toml")
+	git("commit", "-q", "-m", "base")
+	git("checkout", "-q", "-b", "feat")
+	t.Chdir(tmp)
+
+	lockPyproject := filepath.Join(".mise", "locks", "pypi-check-jsonschema", "0.40.0", "pyproject.toml")
+	vendorMise := filepath.Join("vendor", "mise.toml")
+	writeHookFile(t, filepath.Join(tmp, lockPyproject), "[project]\nname = \"mise-lock\"\n")
+	writeHookFile(t, filepath.Join(tmp, "openspec", "changes", "demo", "pyproject.toml"), "[project]\nname = \"spec-demo\"\n")
+	writeHookFile(t, filepath.Join(tmp, "openspec", "changes", "demo", "biome.json"), `{}`)
+	writeHookFile(t, filepath.Join(tmp, "openspec", "changes", "demo", "Taskfile.yml"), "tasks:\n  bad:\n    cmds: ['! a | b']\n")
+	writeHookFile(t, filepath.Join(tmp, vendorMise), "[env]\nDATA = \"/Users/alice/bad\"\n")
+	writeHookFile(t, filepath.Join(tmp, "target", "profiles.yml"), "demo:\n  target: dev\n  outputs:\n    dev:\n      type: duckdb\n      path: /Users/alice/db.duckdb\n")
+
+	// --changed skips all pack-ignored directories (and skips calling packs with zero remaining files).
+	if code, out, errStr := run("check", "--changed"); code != 0 || out != "" || errStr != "" {
+		t.Fatalf("check --changed should skip ignored dirs: code=%d out=%q err=%q", code, out, errStr)
+	}
+	t.Run("skips pack invocation when all files are filtered", func(t *testing.T) {
+		called := false
+		probe := lint.Pack{
+			Name: "probe",
+			SkipDir: func(name string) bool {
+				return strings.HasPrefix(name, ".") || name == "openspec" || name == "vendor" || name == "target"
+			},
+			CheckFiles: func([]string, lint.DiffContext, *diag.Reporter) error {
+				called = true
+				return nil
+			},
+		}
+		var out, errBuf bytes.Buffer
+		if code := lint.Run([]string{"check", "--changed"}, []lint.Pack{probe}, inProcess, engine.ScanSecrets, nil, &out, &errBuf); code != 0 || called {
+			t.Fatalf("expected probe pack not to be invoked: code=%d called=%v out=%q err=%q", code, called, out.String(), errBuf.String())
+		}
+	})
+
+	// Explicit file arguments remain unfiltered for packs that check explicit paths.
+	if code, out, errStr := run("check", lockPyproject); code != 1 || !strings.Contains(out, "python/ruff-config-required") || errStr != "" {
+		t.Fatalf("explicit check on %s should still fail: code=%d out=%q err=%q", lockPyproject, code, out, errStr)
+	}
+	if code, out, errStr := run("check", vendorMise); code != 1 || !strings.Contains(out, "mise/portable-path") || errStr != "" {
+		t.Fatalf("explicit check on %s should still fail: code=%d out=%q err=%q", vendorMise, code, out, errStr)
+	}
+
+	// Mixed batch under --changed: real root violation is reported while skipped-dir files remain silent.
+	writeHookFile(t, filepath.Join(tmp, "biome.json"), `{}`)
+	if code, out, errStr := run("check", "--changed"); code != 1 || !strings.Contains(out, "biome/includes-required") || strings.Contains(out, "openspec") || strings.Contains(out, ".mise") || errStr != "" {
+		t.Fatalf("mixed --changed batch should report only root biome.json: code=%d out=%q err=%q", code, out, errStr)
+	}
+	if err := os.Remove(filepath.Join(tmp, "biome.json")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Committed skipped-dir files are also ignored by --branch main.
+	git("add", ".")
+	git("commit", "-q", "-m", "add skipped-dir files")
+	if code, out, errStr := run("check", "--branch", "main"); code != 0 || out != "" || errStr != "" {
+		t.Fatalf("check --branch main should skip ignored dirs: code=%d out=%q err=%q", code, out, errStr)
+	}
+
+	// --changed --secrets still scans tracked/untracked hidden files like .github/workflows/.
+	fakePAT := "ghp_" + "aB3dE5fG7hI9jK1mN3pQ5rS7tU9vW1xY3zA5"
+	writeHookFile(t, filepath.Join(tmp, ".github", "workflows", "ci.yml"), "env:\n  TOKEN: "+fakePAT+"\n")
+	if code, out, errStr := run("check", "--changed", "--secrets"); code != 1 || !strings.Contains(out, "secrets/github-pat") || errStr != "" {
+		t.Fatalf("check --changed --secrets should catch secret in .github/: code=%d out=%q err=%q", code, out, errStr)
+	}
+}
