@@ -5,5 +5,4 @@ dist/
 mise.local.toml
 mise.*.local.toml
 .miserc.local.toml
-/openspec/
 /plumb

@@ -1,0 +1,19 @@
+presets:
+  - repo: https://github.com/t-silvers/openspec-presets
+    sha: 45a09365f42a751a1df4d609faca814e255391f0
+    use: [standard, quick, spike]
+
+schema: spec-driven
+
+context: |
+  Standalone public Go CLI (`github.com/t-silvers/plumb`) for fast, zero-config project-level invariants, cross-tool config hygiene, framework AST rules, secrets, and a cross-harness coding-agent Stop hook.
+  Keep `plumb` stateless, single-binary, and zero-config: no background polling daemons, Unix sockets, TUIs, file formatters, or per-repo `.plumb.yaml` runner configs.
+  Keep `internal/diag.Diagnostic` presentation-free (edge rendering only) and preserve exit codes (0 clean/advisory-only, 1 error findings, 2 bad flags/missing tool/unreadable path).
+
+rules:
+  proposal:
+    - State explicit non-goals and deferred roadmap items clearly.
+  specs:
+    - Keep requirements atomic, testable, and aligned with existing CLI exit codes and JSON/text output contracts.
+  tasks:
+    - Include running `task check` before completion.
