@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -75,12 +76,9 @@ func runFastGate(repoRoot string, stderr io.Writer) fastGateResult {
 	// os/exec serializes writes to the same comparable writer. Read it only
 	// after Wait completes, never on the timeout path.
 	cmd.Stdout, cmd.Stderr = outBuf, outBuf
-	cmd.Env = append(os.Environ(),
-		"NO_COLOR=1",
-		"CLICOLOR=0",
-		"FORCE_COLOR=0",
-		"PLUMB_SKIP_STOP_HOOK=1",
-	)
+	userConfigDir, _ := os.UserConfigDir()
+	homeDir, _ := os.UserHomeDir()
+	cmd.Env = buildFastGateEnv(os.Environ(), userConfigDir, homeDir)
 	configureFastGateProcessGroup(cmd)
 
 	if err := cmd.Start(); err != nil {
@@ -114,6 +112,64 @@ func runFastGate(repoRoot string, stderr io.Writer) fastGateResult {
 		fmt.Fprintf(stderr, "warning: fast gate %q timed out after %s; continuing\n", fastGateTaskName, timeout)
 		return fastGateResult{}
 	}
+}
+
+// buildFastGateEnv normalizes subprocess environment variables for `task check:fast`.
+// On macOS GUI hooks where XDG_CONFIG_HOME is unset, Go Task checks os.UserConfigDir()
+// (~/Library/Application Support) instead of ~/.config, missing ~/.config/task/taskrc.yml
+// (and its trusted-hosts). Default XDG_CONFIG_HOME to <homeDir>/.config only when unset,
+// ~/.config/task/taskrc.{yml,yaml} exists, and no native taskrc exists under userConfigDir.
+func buildFastGateEnv(base []string, userConfigDir, homeDir string) []string {
+	injectXDG := ""
+	if !envHasNonEmpty(base, "XDG_CONFIG_HOME") && homeDir != "" {
+		xdgConfig := filepath.Join(homeDir, ".config")
+		if (userConfigDir == "" || filepath.Clean(xdgConfig) != filepath.Clean(userConfigDir)) &&
+			hasTaskRC(xdgConfig) &&
+			!hasTaskRC(userConfigDir) {
+			injectXDG = xdgConfig
+		}
+	}
+
+	env := make([]string, 0, len(base)+5)
+	for _, kv := range base {
+		if injectXDG != "" && strings.HasPrefix(kv, "XDG_CONFIG_HOME=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	if injectXDG != "" {
+		env = append(env, "XDG_CONFIG_HOME="+injectXDG)
+	}
+	return append(env,
+		"NO_COLOR=1",
+		"CLICOLOR=0",
+		"FORCE_COLOR=0",
+		"PLUMB_SKIP_STOP_HOOK=1",
+	)
+}
+
+func envHasNonEmpty(env []string, key string) bool {
+	prefix := key + "="
+	found := false
+	for _, kv := range env {
+		if val, ok := strings.CutPrefix(kv, prefix); ok {
+			found = strings.TrimSpace(val) != ""
+		}
+	}
+	return found
+}
+
+func hasTaskRC(configRoot string) bool {
+	if configRoot == "" {
+		return false
+	}
+	for _, name := range []string{"taskrc.yml", "taskrc.yaml"} {
+		info, err := os.Stat(filepath.Join(configRoot, "task", name))
+		if err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	return false
 }
 
 func resolveFastGateTimeout(stderr io.Writer) time.Duration {
