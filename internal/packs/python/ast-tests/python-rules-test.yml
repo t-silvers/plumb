@@ -4,8 +4,8 @@ valid:
   - 'con.execute(f"SELECT count(*) FROM {table}")'
   - 'con.sql(f"DESCRIBE {view}")'
   - 'rel.filter("x > 0")'
-  - "con.execute(f\"SELECT count(*) FROM {table} WHERE nullif(sample_id, '') IS NULL OR nullif({feature_key}, '') IS NULL\")"
-  - "con.execute(f\"SELECT 'a' AS tag FROM {tbl} WHERE status = 'ok'\")"
+  - 'con.execute(f"SELECT count(*) FROM {table} WHERE nullif(sample_id, '''') IS NULL OR nullif({feature_key}, '''') IS NULL")'
+  - 'con.execute(f"SELECT ''a'' AS tag FROM {tbl} WHERE status = ''ok''")'
   - |
     con.execute(f"""
       SELECT CASE WHEN s.tissue = 'tumor' THEN 1 ELSE 0 END
@@ -13,10 +13,10 @@ valid:
       WHERE s.tissue IN ('tumor', 'normal')
     """)
 invalid:
-  - "con.read_parquet(files).filter(f\"model = '{model}'\")"
+  - 'con.read_parquet(files).filter(f"model = ''{model}''")'
   - 'source.filter(f"feature >= {start} AND feature < {stop}")'
-  - "con.execute(f\"SELECT * FROM t WHERE name = '{name}'\")"
-  - "con.sql(f\"SELECT * FROM t WHERE cohort = '{cohort}'\")"
+  - 'con.execute(f"SELECT * FROM t WHERE name = ''{name}''")'
+  - 'con.sql(f"SELECT * FROM t WHERE cohort = ''{cohort}''")'
 ---
 id: python-hardcoded-host-path
 valid:

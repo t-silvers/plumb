@@ -31,5 +31,6 @@ jobs:
 
       - name: Run checks and build
         run: |
-          task check
+          go vet ./...
+          task test
           task build

@@ -7,8 +7,8 @@ note: >-
   DLT_DATA_DIR/DLT_LOCAL_DIR from mise.toml so [pipelines.<name>] does not become decorative.
   If this module intentionally embeds an ephemeral pipeline, remove [pipelines.<name>] from .dlt/config.toml.
 ignores:
-  - "**/tests/**"
-  - "**/test_*.py"
+  - '**/tests/**'
+  - '**/test_*.py'
 rule:
   kind: call
   all:

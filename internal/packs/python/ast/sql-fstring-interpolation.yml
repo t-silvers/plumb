@@ -8,8 +8,8 @@ note: >-
   interpolating values into SQL strings.
   AVOID: Replacing the f-string with `"..." % val` or `.format(...)` concatenation.
 ignores:
-  - "**/tests/**"
-  - "**/test_*.py"
+  - '**/tests/**'
+  - '**/test_*.py'
 rule:
   any:
     - kind: call

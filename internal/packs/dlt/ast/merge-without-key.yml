@@ -7,8 +7,8 @@ note: >-
   or switch write_disposition to "replace" or "append".
   AVOID: Adding a synthetic row-index key or silencing this rule without a real natural key.
 ignores:
-  - "**/tests/**"
-  - "**/test_*.py"
+  - '**/tests/**'
+  - '**/test_*.py'
 rule:
   kind: call
   all:

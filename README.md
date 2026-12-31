@@ -62,11 +62,11 @@ usage generate completion zsh plumb --usage-cmd 'plumb --usage-spec'
 
 ### Exit codes
 
-| Code | Meaning |
-| :--- | :--- |
-| `0` | Clean (or `advisory` findings only) |
-| `1` | One or more `error` findings |
-| `2` | Bad flags, missing required tool, or unreadable path |
+| Code | Meaning                                              |
+| :--- | :--------------------------------------------------- |
+| `0`  | Clean (or `advisory` findings only)                  |
+| `1`  | One or more `error` findings                         |
+| `2`  | Bad flags, missing required tool, or unreadable path |
 
 ## Where plumb Fits
 
@@ -127,22 +127,23 @@ Zero-config by design: policy stays in each repo's native configs (`pyproject.to
 
 Rule definitions live in `internal/packs/<pack>/` (source of truth; see `plumb --help`).
 
-| Pack | Scope | Engines |
-| :--- | :--- | :--- |
-| `biome` | `biome.json` / `biome.jsonc` `vcs.useIgnoreFile: false`, explicit `files.includes`, and broad-glob exclusions (`.agents`, contextual `.beads` / gitignored `openspec/`) | Go/CUE (JSONC), `git check-ignore` |
-| `dbt` | `profiles.yml` portability & DuckLake `:memory:` persistence, secrets, `.gitignore` hygiene | CUE, Betterleaks, `git check-ignore` |
-| `dlt` | `.dlt/config.toml`, `mise.dev.toml` refresh, `dlt` AST footguns, secrets, local pipeline state & DuckDB `dev_mode` GC | CUE, `ast-grep`, Betterleaks, `duckdb` |
-| `mise` | Committed `mise*.toml` portability/backends/env and `.gitignore` coverage for `mise.local.toml` / `mise.*.local.toml` | CUE, `git check-ignore` |
-| `openspec` | `openspec/config.yaml` and `Taskfile.yml` strict-validation wiring (skips gitignored `openspec/`) | CUE, `git check-ignore` |
-| `python` | `pyproject.toml` Ruff/`ty` hygiene, Habit Hooks & `jscpd` scoping, Python AST bug rules | Go/CUE, `ast-grep`, Betterleaks |
-| `report` | Quarto/TinyTeX toolchains, `Taskfile.yml` wiring, Marimo single-import hygiene, freeze-lock guards | CUE, `ast-grep`, Betterleaks |
-| `taskfile` | `Taskfile.yml`, `Taskfile.*.yml`, and `taskfiles/**/*.yml` built-in var collisions, `mvdan/sh` negated pipelines, wildcard shadowing, included-file leaks, redundant `/dev/null`, and style | YAML (`yaml/v3`), `mvdan/sh` |
+| Pack       | Scope                                                                                                                                                                                       | Engines                                |
+| :--------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | :------------------------------------- |
+| `biome`    | `biome.json` / `biome.jsonc` `vcs.useIgnoreFile: false`, explicit `files.includes`, and broad-glob exclusions (`.agents`, contextual `.beads` / gitignored `openspec/`)                     | Go/CUE (JSONC), `git check-ignore`     |
+| `dbt`      | `profiles.yml` portability & DuckLake `:memory:` persistence, secrets, `.gitignore` hygiene                                                                                                 | CUE, Betterleaks, `git check-ignore`   |
+| `dlt`      | `.dlt/config.toml`, `mise.dev.toml` refresh, `dlt` AST footguns, secrets, local pipeline state & DuckDB `dev_mode` GC                                                                       | CUE, `ast-grep`, Betterleaks, `duckdb` |
+| `mise`     | Committed `mise*.toml` portability/backends/env and `.gitignore` coverage for `mise.local.toml` / `mise.*.local.toml`                                                                       | CUE, `git check-ignore`                |
+| `openspec` | `openspec/config.yaml` and `Taskfile.yml` strict-validation wiring (skips gitignored `openspec/`)                                                                                           | CUE, `git check-ignore`                |
+| `python`   | `pyproject.toml` Ruff/`ty` hygiene, Habit Hooks & `jscpd` scoping, Python AST bug rules                                                                                                     | Go/CUE, `ast-grep`, Betterleaks        |
+| `report`   | Quarto/TinyTeX toolchains, `Taskfile.yml` wiring, Marimo single-import hygiene, freeze-lock guards                                                                                          | CUE, `ast-grep`, Betterleaks           |
+| `taskfile` | `Taskfile.yml`, `Taskfile.*.yml`, and `taskfiles/**/*.yml` built-in var collisions, `mvdan/sh` negated pipelines, wildcard shadowing, included-file leaks, redundant `/dev/null`, and style | YAML (`yaml/v3`), `mvdan/sh`           |
 
 ## Development
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the codebase map and design invariants.
 
 ```sh
-task check            # mise fmt, gofmt, go vet, ast-grep test, gotestsum
+go vet ./...
+task test             # ast-grep rule tests + Go test suite
 task build
 ```

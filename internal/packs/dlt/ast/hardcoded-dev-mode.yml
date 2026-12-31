@@ -7,8 +7,8 @@ note: >-
   `mise -E dev` (mise.dev.toml with PIPELINES__<NAME>__REFRESH=drop_sources).
   AVOID: Passing dev_mode via a boolean flag variable or helper wrapper to evade this check.
 ignores:
-  - "**/tests/**"
-  - "**/test_*.py"
+  - '**/tests/**'
+  - '**/test_*.py'
 rule:
   kind: keyword_argument
   all:

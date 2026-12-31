@@ -63,11 +63,12 @@ func TestScanSecretsRespectsAllowMarkersAndSkipsBinaries(t *testing.T) {
 
 func TestScanSecretsNonSecretKeyAllowlist(t *testing.T) {
 	const highEntropy = "aB3dE5fG7hI9jK1m" // entropy > 3.5
+	const citeRef = "ferguson1973"
 	fakePAT := "ghp_" + "aB3dE5fG7hI9jK1mN3pQ5rS7tU9vW1xY3zA5"
 
 	// Representative modeling-key shapes: JSON, dotted, camelCase, UPPER_SNAKE, kebab-case, and UTF-8 prefix.
 	clean := strings.Join([]string{
-		`{"key": "ART001", "citation_key": "ferguson1973", "item_type": "journalArticle"}`,
+		`{"key": "ART001", "citation_key": "` + citeRef + `", "item_type": "journalArticle"}`,
 		`item.citation_key = "` + highEntropy + `"`,
 		`authorCitationKey = "` + highEntropy + `"`,
 		`AUTHOR_CITATION_KEY = "` + highEntropy + `"`,

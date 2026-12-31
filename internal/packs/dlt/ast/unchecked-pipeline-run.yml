@@ -7,8 +7,8 @@ note: >-
   LoadInfo and call `info.raise_on_failed_jobs()` so failed load jobs fail loudly.
   AVOID: Assigning to a throwaway `_ = pipeline.run(...)` without checking failed jobs.
 ignores:
-  - "**/tests/**"
-  - "**/test_*.py"
+  - '**/tests/**'
+  - '**/test_*.py'
 rule:
   all:
     - any:

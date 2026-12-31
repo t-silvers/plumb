@@ -6,8 +6,8 @@ note: >-
   Use msgspec.Struct(frozen=True) with strict=True for parsed data, or guard explicitly with
   `isinstance(x, int) and not isinstance(x, bool)` (or `not isinstance(x, bool) and isinstance(x, ...)`).
 ignores:
-  - "**/tests/**"
-  - "**/test_*.py"
+  - '**/tests/**'
+  - '**/test_*.py'
 rule:
   kind: call
   all:
